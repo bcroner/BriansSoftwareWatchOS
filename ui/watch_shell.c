@@ -92,7 +92,25 @@ static void run_network_probe(void) {
     }
 }
 
+static char live_companion_title[32] = "BRIANSPHONE SYNC";
+static char live_companion_body[32]  = "UDP :5555 LISTENING";
+
+void watch_shell_on_companion_msg(const char *msg) {
+    int i = 0;
+    while (msg[i] && msg[i] != '\n' && msg[i] != '\r' && i < 24) {
+        live_companion_body[i] = msg[i];
+        i++;
+    }
+    live_companion_body[i] = '\0';
+    notif_titles[0] = live_companion_title;
+    notif_bodies[0] = live_companion_body;
+    if (notif_count == 0) notif_count = 1;
+    current_screen = SCREEN_NOTIFICATIONS;
+}
+
 void watch_shell_init(void) {
+    notif_titles[0] = live_companion_title;
+    notif_bodies[0] = live_companion_body;
     current_screen = SCREEN_WATCH_FACE;
     crown_index = 0;
     face_theme = 0;

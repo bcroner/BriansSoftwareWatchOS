@@ -3,6 +3,7 @@
 #include "uart.h"
 #include "virtio_kbd.h"
 #include "net.h"
+#include "../deps/BriansSoftwareNet/include/bs_net.h"
 
 #define UART0_DR     ((volatile uint32_t *)0x09000000ULL)
 #define UART0_FR     ((volatile uint32_t *)0x09000018ULL)
@@ -11,6 +12,7 @@
 
 extern void watch_shell_init(void);
 extern void watch_shell_handle_key(char key);
+extern void watch_shell_on_companion_msg(const char *msg);
 extern void watch_shell_tick(uint32_t tick);
 extern void watch_shell_render_frame(uint32_t tick);
 
@@ -35,7 +37,7 @@ int uart_getc_nonblocking(void) {
 
 void kmain(void) {
     uart_init();
-    uart_puts("\n[BriansSoftwareWatchOS v0.4.0] Booting Interactive Sub-App Shell...\n");
+    uart_puts("\n[BriansSoftwareWatchOS v0.5.0] Booting Companion-Synced WatchOS...\n");
 
     ramfb_init();
     virtio_kbd_init();
@@ -46,9 +48,20 @@ void kmain(void) {
 
     uint32_t tick = 0;
     uint32_t idle_spins = 0;
+    char udp_buf[128];
 
     while (1) {
-        net_poll();
+        uint32_t sender_ip = 0;
+        int ulen = bs_net_udp_recv(5555, udp_buf, sizeof(udp_buf) - 1, &sender_ip);
+        if (ulen > 0) {
+            udp_buf[ulen] = '\0';
+            uart_puts("[Companion UDP :5555] Received: ");
+            uart_puts(udp_buf);
+            uart_puts("\n");
+            watch_shell_on_companion_msg(udp_buf);
+            watch_shell_render_frame(tick);
+        }
+
         int ch = virtio_kbd_poll_key();
         if (ch < 0) ch = uart_getc_nonblocking();
 
