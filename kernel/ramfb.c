@@ -1,0 +1,161 @@
+#include "ramfb.h"
+
+extern void uart_puts(const char *s);
+
+#define FW_CFG_DMA_ADDR ((volatile uint64_t *)0x09020010ULL)
+#define FB_BASE         ((volatile uint32_t *)0x42000000ULL)
+
+#define DMA_CTL_ERROR  0x01u
+#define DMA_CTL_READ   0x02u
+#define DMA_CTL_SKIP   0x04u
+#define DMA_CTL_SELECT 0x08u
+#define DMA_CTL_WRITE  0x10u
+
+struct fw_cfg_dma_access {
+    uint32_t control;
+    uint32_t length;
+    uint64_t address;
+} __attribute__((packed));
+
+struct ramfb_cfg {
+    uint64_t addr;
+    uint32_t fourcc;
+    uint32_t flags;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+} __attribute__((packed));
+
+static volatile struct fw_cfg_dma_access dma_acc __attribute__((aligned(16)));
+static struct ramfb_cfg rf_cfg __attribute__((aligned(16)));
+static uint32_t dir_count_be __attribute__((aligned(16)));
+static struct {
+    uint32_t size;
+    uint16_t select;
+    uint16_t reserved;
+    char name[56];
+} __attribute__((packed, aligned(16))) dir_entry;
+
+static inline uint16_t bswap16(uint16_t x) {
+    return (uint16_t)((x >> 8) | (x << 8));
+}
+
+static inline uint32_t bswap32(uint32_t x) {
+    return ((x & 0xff000000u) >> 24) | ((x & 0x00ff0000u) >> 8) |
+           ((x & 0x0000ff00u) << 8)  | ((x & 0x000000ffu) << 24);
+}
+
+static inline uint64_t bswap64(uint64_t x) {
+    return ((uint64_t)bswap32((uint32_t)x) << 32) | bswap32((uint32_t)(x >> 32));
+}
+
+static int str_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a++ != *b++) return 0;
+    }
+    return *a == *b;
+}
+
+static void fw_cfg_dma_xfer(uint32_t control, void *buf, uint32_t len) {
+    dma_acc.control = bswap32(control);
+    dma_acc.length  = bswap32(len);
+    dma_acc.address = bswap64((uint64_t)(uintptr_t)buf);
+    __asm__ volatile("dsb sy" ::: "memory");
+    *FW_CFG_DMA_ADDR = bswap64((uint64_t)(uintptr_t)&dma_acc);
+    __asm__ volatile("dsb sy" ::: "memory");
+    while (bswap32(dma_acc.control) & ~DMA_CTL_ERROR) {}
+}
+
+void ramfb_init(void) {
+    /* Select FW_CFG_FILE_DIR (0x0019) and read 32-bit big-endian file count */
+    fw_cfg_dma_xfer((0x0019u << 16) | DMA_CTL_SELECT | DMA_CTL_READ, &dir_count_be, 4);
+    uint32_t count = bswap32(dir_count_be);
+
+    for (uint32_t i = 0; i < count; i++) {
+        fw_cfg_dma_xfer(DMA_CTL_READ, &dir_entry, sizeof(dir_entry));
+        if (str_eq(dir_entry.name, "etc/ramfb")) {
+            uint16_t sel = bswap16(dir_entry.select);
+            rf_cfg.addr   = bswap64(0x42000000ULL);
+            rf_cfg.fourcc = bswap32(0x34325258u); /* DRM_FORMAT_XRGB8888 ('XR24') */
+            rf_cfg.flags  = 0;
+            rf_cfg.width  = bswap32(FB_WIDTH);
+            rf_cfg.height = bswap32(FB_HEIGHT);
+            rf_cfg.stride = bswap32(FB_WIDTH * 4);
+            fw_cfg_dma_xfer(((uint32_t)sel << 16) | DMA_CTL_SELECT | DMA_CTL_WRITE,
+                            &rf_cfg, sizeof(rf_cfg));
+            uart_puts("[ramfb] OK: 396x484 XRGB8888 active at 0x42000000\n");
+            return;
+        }
+    }
+    uart_puts("[ramfb] ERROR: etc/ramfb not found\n");
+}
+
+void fb_clear(uint32_t color) {
+    for (int i = 0; i < FB_WIDTH * FB_HEIGHT; i++) {
+        FB_BASE[i] = color;
+    }
+}
+
+void fb_fill_rect(int x, int y, int w, int h, uint32_t color) {
+    for (int dy = 0; dy < h; dy++) {
+        int py = y + dy;
+        if (py < 0 || py >= FB_HEIGHT) continue;
+        for (int dx = 0; dx < w; dx++) {
+            int px = x + dx;
+            if (px < 0 || px >= FB_WIDTH) continue;
+            FB_BASE[py * FB_WIDTH + px] = color;
+        }
+    }
+}
+
+static const uint8_t glyphs[][5] = {
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00},
+    {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39},
+    {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E},
+    {0x00,0x36,0x36,0x00,0x00}, {0x7E,0x11,0x11,0x11,0x7E},
+    {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41},
+    {0x7F,0x09,0x09,0x09,0x01}, {0x3E,0x41,0x49,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00},
+    {0x3F,0x40,0x40,0x40,0x3F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7F,0x01,0x01},
+    {0x3F,0x40,0x38,0x40,0x3F}, {0x7F,0x09,0x19,0x29,0x46},
+    {0x7F,0x04,0x08,0x10,0x7F}, {0x7F,0x09,0x09,0x09,0x06},
+    {0x7F,0x02,0x0C,0x02,0x7F}, {0x63,0x13,0x08,0x64,0x63},
+    {0x7F,0x08,0x14,0x22,0x41}, {0x7F,0x40,0x40,0x40,0x40},
+    {0x1F,0x20,0x40,0x20,0x1F}, {0x07,0x08,0x70,0x08,0x07},
+    {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00},
+    {0x63,0x14,0x08,0x14,0x63}, {0x00,0x00,0x00,0x00,0x00},
+};
+
+static int glyph_index(char c) {
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c == ':') return 10;
+    const char *map = "ABCDEFGHIUOSTWRNPM%KLVY-.X";
+    for (int i = 0; map[i]; i++) {
+        if (c == map[i]) return 11 + i;
+    }
+    return 37;
+}
+
+void fb_draw_char(int x, int y, char c, uint32_t fg, int scale) {
+    int idx = glyph_index(c);
+    for (int col = 0; col < 5; col++) {
+        uint8_t bits = glyphs[idx][col];
+        for (int row = 0; row < 7; row++) {
+            if (bits & (1 << row)) {
+                fb_fill_rect(x + col * scale, y + row * scale, scale, scale, fg);
+            }
+        }
+    }
+}
+
+void fb_draw_string(int x, int y, const char *s, uint32_t fg, int scale) {
+    while (*s) {
+        fb_draw_char(x, y, *s++, fg, scale);
+        x += 6 * scale;
+    }
+}
