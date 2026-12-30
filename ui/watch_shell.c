@@ -4,24 +4,51 @@
 #include "../kernel/net.h"
 
 typedef enum {
-    SCREEN_WATCH_FACE = 0,
-    SCREEN_APP_GRID   = 1,
-    SCREEN_ACTIVITY   = 2,
-    SCREEN_NETWORK    = 3,
-    SCREEN_COUNT      = 4
+    SCREEN_WATCH_FACE    = 0,
+    SCREEN_APP_GRID      = 1,
+    SCREEN_ACTIVITY      = 2,
+    SCREEN_NETWORK       = 3,
+    SCREEN_HEART_RATE    = 4,
+    SCREEN_STOPWATCH     = 5,
+    SCREEN_NOTIFICATIONS = 6
 } watch_screen_t;
 
 static watch_screen_t current_screen = SCREEN_WATCH_FACE;
 static int crown_index = 0;
 static int face_theme = 0;
+
+/* Network screen state */
 static char dns_result_str[32] = "PRESS ENTER TO TEST";
 static char http_status_str[32] = "READY";
+
+/* Heart Rate ECG state */
+static uint32_t bpm_current = 72;
+static uint32_t ecg_phase = 0;
+
+/* Stopwatch state (in tenths of a second) */
+static int sw_running = 0;
+static uint32_t sw_tenths = 0;
+static uint32_t sw_lap_tenths = 0;
+
+/* BriansPhone Companion Notification Drawer state */
+static int notif_selected = 0;
+static int notif_count = 3;
+static const char *notif_titles[3] = {
+    "BRIANSPHONE SYNC",
+    "MESSAGES: SOPHIE",
+    "ACTIVITY GOAL"
+};
+static const char *notif_bodies[3] = {
+    "CONNECTED VIA BLE-IPC",
+    "LUNCH AT 12:30 PM?",
+    "MOVE RING 80% COMPLETE"
+};
 
 static const char *app_names[6] = {
     "HEART RATE",
     "WORKOUT",
     "NETWORK",
-    "MUSIC",
+    "MESSAGES",
     "TIMER",
     "SETTINGS"
 };
@@ -30,10 +57,16 @@ static const uint32_t app_colors[6] = {
     0x00FF3B30,
     0x0034C759,
     0x00007AFF,
-    0x00FF2D55,
+    0x005AC8FA,
     0x00FF9500,
     0x008E8E93
 };
+
+static void format_uint2(uint32_t v, char out[3]) {
+    out[0] = (char)('0' + ((v / 10) % 10));
+    out[1] = (char)('0' + (v % 10));
+    out[2] = '\0';
+}
 
 static void run_network_probe(void) {
     uart_puts("[Network] Running nslookup example.com...\n");
@@ -46,7 +79,6 @@ static void run_network_probe(void) {
     } else {
         const char *err = "DNS TIMEOUT";
         for (int i = 0; i < 12; i++) dns_result_str[i] = err[i];
-        uart_puts("[nslookup] Failed\n");
     }
 
     static char body[1024];
@@ -54,7 +86,6 @@ static void run_network_probe(void) {
     if (rx > 0) {
         const char *ok = "HTTP 200 OK";
         for (int i = 0; i < 12; i++) http_status_str[i] = ok[i];
-        uart_puts("[http] GET https://example.com succeeded!\n");
     } else {
         const char *fail = "HTTP ERR";
         for (int i = 0; i < 9; i++) http_status_str[i] = fail[i];
@@ -65,23 +96,70 @@ void watch_shell_init(void) {
     current_screen = SCREEN_WATCH_FACE;
     crown_index = 0;
     face_theme = 0;
+    sw_running = 0;
+    sw_tenths = 0;
+    notif_selected = 0;
+}
+
+void watch_shell_tick(uint32_t tick) {
+    ecg_phase = (ecg_phase + 2) % 64;
+    if ((tick % 5) == 0) {
+        bpm_current = 68 + (tick % 9);
+    }
+    if (sw_running) {
+        sw_tenths += 2;
+    }
 }
 
 void watch_shell_handle_key(char key) {
     if (key == ' ' || key == '\t') {
-        current_screen = (watch_screen_t)((current_screen + 1) % SCREEN_COUNT);
+        /* Side Button: return to App Grid from any sub-app, or cycle main screens */
+        if (current_screen >= SCREEN_HEART_RATE) {
+            current_screen = SCREEN_APP_GRID;
+        } else {
+            current_screen = (watch_screen_t)((current_screen + 1) % 4);
+        }
     } else if (key == 'w' || key == 'W' || key == 'k' || key == 'K') {
         if (current_screen == SCREEN_WATCH_FACE) face_theme = (face_theme + 1) % 3;
-        else crown_index = (crown_index + 5) % 6;
+        else if (current_screen == SCREEN_APP_GRID) crown_index = (crown_index + 5) % 6;
+        else if (current_screen == SCREEN_NOTIFICATIONS && notif_count > 0) {
+            notif_selected = (notif_selected + notif_count - 1) % notif_count;
+        } else if (current_screen == SCREEN_STOPWATCH) {
+            sw_lap_tenths = sw_tenths;
+            uart_puts("[Stopwatch] Lap recorded\n");
+        }
     } else if (key == 's' || key == 'S' || key == 'j' || key == 'J') {
         if (current_screen == SCREEN_WATCH_FACE) face_theme = (face_theme + 2) % 3;
-        else crown_index = (crown_index + 1) % 6;
+        else if (current_screen == SCREEN_APP_GRID) crown_index = (crown_index + 1) % 6;
+        else if (current_screen == SCREEN_NOTIFICATIONS && notif_count > 0) {
+            notif_selected = (notif_selected + 1) % notif_count;
+        } else if (current_screen == SCREEN_STOPWATCH) {
+            sw_running = 0;
+            sw_tenths = 0;
+            sw_lap_tenths = 0;
+            uart_puts("[Stopwatch] Reset\n");
+        }
     } else if (key == '\r' || key == '\n') {
         if (current_screen == SCREEN_APP_GRID) {
-            if (crown_index == 1) current_screen = SCREEN_ACTIVITY;
+            if (crown_index == 0) current_screen = SCREEN_HEART_RATE;
+            else if (crown_index == 1) current_screen = SCREEN_ACTIVITY;
             else if (crown_index == 2) current_screen = SCREEN_NETWORK;
+            else if (crown_index == 3) current_screen = SCREEN_NOTIFICATIONS;
+            else if (crown_index == 4) current_screen = SCREEN_STOPWATCH;
         } else if (current_screen == SCREEN_NETWORK) {
             run_network_probe();
+        } else if (current_screen == SCREEN_STOPWATCH) {
+            sw_running = !sw_running;
+            uart_puts(sw_running ? "[Stopwatch] Started\n" : "[Stopwatch] Paused\n");
+        } else if (current_screen == SCREEN_HEART_RATE) {
+            bpm_current = 76;
+            ecg_phase = 14;
+        } else if (current_screen == SCREEN_NOTIFICATIONS) {
+            if (notif_count > 0) {
+                notif_count--;
+                if (notif_selected >= notif_count && notif_count > 0) notif_selected = notif_count - 1;
+                uart_puts("[BriansPhone] Notification cleared\n");
+            }
         }
     }
 }
@@ -109,10 +187,10 @@ static void render_watch_face(void) {
     fb_draw_string(96, 205, "WED DEC 30", accent, 2);
 
     fb_fill_rect(28, 250, 340, 72, 0x00161F2C);
-    fb_draw_string(44, 274, "HR: 68 BPM", 0x00FF3B30, 3);
+    fb_draw_string(44, 274, "HR: 72 BPM", 0x00FF3B30, 3);
 
     fb_fill_rect(28, 336, 340, 72, 0x00161F2C);
-    fb_draw_string(44, 360, "STEPS: 3420", 0x00FF9500, 3);
+    fb_draw_string(44, 360, "NOTIFS: 3", 0x005AC8FA, 3);
 
     fb_draw_string(36, 434, "SPACE:APPS  W-S:THEME", 0x008E8E93, 2);
 }
@@ -172,11 +250,109 @@ static void render_network_screen(void) {
     fb_draw_string(28, 436, "ENTER:NSLOOKUP+HTTP", 0x008E8E93, 2);
 }
 
+static void render_heart_rate_ecg(void) {
+    /* 64-sample P-QRS-T cardiac waveform offset table */
+    static const int8_t ecg_wave[64] = {
+         0,  0,  0,  0, -4, -8, -4,  0,  0,  0,  8, -42, 24, -6,  0,  0,
+        -6, -12, -14, -8, 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0, -4, -8, -4,  0,  0,  0,  8, -42, 24, -6,  0,  0,
+        -6, -12, -14, -8, 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
+    };
+
+    fb_draw_string(28, 28, "HEART RATE ECG", 0x00FF3B30, 2);
+
+    /* Live ECG Graph Container */
+    fb_fill_rect(26, 72, 344, 170, 0x00180D10);
+    for (int gx = 40; gx < 360; gx += 32) {
+        fb_fill_rect(gx, 76, 1, 162, 0x0033181E);
+    }
+
+    int base_y = 166;
+    for (int x = 0; x < 330; x += 3) {
+        uint32_t sample_idx = ((uint32_t)(x / 3) + ecg_phase) % 64;
+        int y = base_y + ecg_wave[sample_idx];
+        fb_fill_rect(32 + x, y, 4, 4, 0x00FF3B30);
+    }
+
+    char bpm_str[4];
+    format_uint2(bpm_current, bpm_str);
+    fb_draw_string(36, 276, bpm_str, 0x00FFFFFF, 7);
+    fb_draw_string(140, 298, "BPM LIVE", 0x00FF3B30, 3);
+
+    fb_draw_string(32, 378, "SINUS RHYTHM NORMAL", 0x0034C759, 2);
+    fb_draw_string(32, 436, "ENTER:PULSE  SPACE:BACK", 0x008E8E93, 2);
+}
+
+static void render_stopwatch(void) {
+    fb_draw_string(28, 28, "STOPWATCH", 0x00FF9500, 3);
+
+    uint32_t total_sec = sw_tenths / 10;
+    uint32_t mins = (total_sec / 60) % 100;
+    uint32_t secs = total_sec % 60;
+    uint32_t tenths = sw_tenths % 10;
+
+    char mm[3], ss[3], tt[2];
+    format_uint2(mins, mm);
+    format_uint2(secs, ss);
+    tt[0] = (char)('0' + tenths);
+    tt[1] = '\0';
+
+    char time_buf[12];
+    time_buf[0] = mm[0]; time_buf[1] = mm[1]; time_buf[2] = ':';
+    time_buf[3] = ss[0]; time_buf[4] = ss[1]; time_buf[5] = '.';
+    time_buf[6] = tt[0]; time_buf[7] = '\0';
+
+    fb_fill_rect(26, 106, 344, 110, 0x00161F2C);
+    fb_draw_string(48, 138, time_buf, 0x00FFFFFF, 6);
+
+    /* Lap readout */
+    uint32_t l_sec = sw_lap_tenths / 10;
+    char l_mm[3], l_ss[3];
+    format_uint2((l_sec / 60) % 100, l_mm);
+    format_uint2(l_sec % 60, l_ss);
+    char lap_buf[16];
+    lap_buf[0] = 'L'; lap_buf[1] = 'A'; lap_buf[2] = 'P'; lap_buf[3] = ' ';
+    lap_buf[4] = l_mm[0]; lap_buf[5] = l_mm[1]; lap_buf[6] = ':';
+    lap_buf[7] = l_ss[0]; lap_buf[8] = l_ss[1]; lap_buf[9] = '\0';
+
+    fb_draw_string(36, 250, lap_buf, 0x005AC8FA, 3);
+    fb_draw_string(36, 310, sw_running ? "RUNNING" : "PAUSED",
+                   sw_running ? 0x0034C759 : 0x00FF9500, 3);
+
+    fb_draw_string(24, 404, "ENTER:START-STOP  W:LAP", 0x008E8E93, 2);
+    fb_draw_string(24, 436, "S:RESET      SPACE:BACK", 0x008E8E93, 2);
+}
+
+static void render_notifications(void) {
+    fb_draw_string(28, 28, "BRIANSPHONE DRAWER", 0x005AC8FA, 2);
+
+    if (notif_count == 0) {
+        fb_fill_rect(28, 160, 340, 100, 0x00161F2C);
+        fb_draw_string(64, 198, "NO NOTIFICATIONS", 0x008E8E93, 2);
+    } else {
+        for (int i = 0; i < notif_count; i++) {
+            int y = 76 + i * 108;
+            if (i == notif_selected) {
+                fb_fill_rect(24, y - 4, 348, 98, 0x005AC8FA);
+            }
+            fb_fill_rect(28, y, 340, 90, 0x00161F2C);
+            fb_draw_string(42, y + 16, notif_titles[i], 0x005AC8FA, 2);
+            fb_draw_string(42, y + 48, notif_bodies[i], 0x00FFFFFF, 2);
+        }
+    }
+
+    fb_draw_string(24, 404, "W-S:SCROLL  ENTER:CLEAR", 0x008E8E93, 2);
+    fb_draw_string(24, 436, "SPACE:BACK TO APP GRID", 0x008E8E93, 2);
+}
+
 void watch_shell_render_frame(uint32_t tick) {
     (void)tick;
     render_bezel_and_crown();
     if (current_screen == SCREEN_WATCH_FACE) render_watch_face();
     else if (current_screen == SCREEN_APP_GRID) render_app_grid();
     else if (current_screen == SCREEN_ACTIVITY) render_activity_rings();
-    else render_network_screen();
+    else if (current_screen == SCREEN_NETWORK) render_network_screen();
+    else if (current_screen == SCREEN_HEART_RATE) render_heart_rate_ecg();
+    else if (current_screen == SCREEN_STOPWATCH) render_stopwatch();
+    else render_notifications();
 }

@@ -11,6 +11,7 @@
 
 extern void watch_shell_init(void);
 extern void watch_shell_handle_key(char key);
+extern void watch_shell_tick(uint32_t tick);
 extern void watch_shell_render_frame(uint32_t tick);
 
 void uart_init(void) {
@@ -34,7 +35,7 @@ int uart_getc_nonblocking(void) {
 
 void kmain(void) {
     uart_init();
-    uart_puts("\n[BriansSoftwareWatchOS v0.3.0] Booting Networked ARM64 WatchOS...\n");
+    uart_puts("\n[BriansSoftwareWatchOS v0.4.0] Booting Interactive Sub-App Shell...\n");
 
     ramfb_init();
     virtio_kbd_init();
@@ -44,6 +45,8 @@ void kmain(void) {
     watch_shell_render_frame(0);
 
     uint32_t tick = 0;
+    uint32_t idle_spins = 0;
+
     while (1) {
         net_poll();
         int ch = virtio_kbd_poll_key();
@@ -56,8 +59,15 @@ void kmain(void) {
             }
             watch_shell_handle_key((char)ch);
             watch_shell_render_frame(tick);
+            idle_spins = 0;
         }
-        for (volatile int d = 0; d < 20000; d++) {}
-        tick++;
+
+        idle_spins++;
+        if (idle_spins >= 2500000) {
+            idle_spins = 0;
+            tick++;
+            watch_shell_tick(tick);
+            watch_shell_render_frame(tick);
+        }
     }
 }
