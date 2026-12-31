@@ -8,7 +8,7 @@
  */
 #include "companion.h"
 
-static void clean(char *s) {
+void companion_clean(char *s) {
     char *w = s;
     for (; *s; s++) {
         uint8_t c = (uint8_t)*s;
@@ -55,7 +55,7 @@ static int in(int64_t v, int64_t lo, int64_t hi) { return v >= lo && v <= hi; }
 
 void companion_parse(char *raw, companion_msg_t *m) {
     const char *p;
-    clean(raw);
+    companion_clean(raw);
     m->kind = COMPANION_IGNORE;
     m->title[0] = m->body[0] = '\0';
     m->arg[0] = m->arg[1] = m->arg[2] = 0;

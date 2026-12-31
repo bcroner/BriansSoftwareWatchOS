@@ -24,6 +24,10 @@ typedef struct {
     int64_t arg[3];
 } companion_msg_t;
 
+/* Makes received text safe to draw and print: control bytes become spaces and
+ * each non-ASCII character becomes '?'. */
+void companion_clean(char *s);
+
 /* Parses one datagram. `raw` is cleaned in place: control bytes become spaces
  * and each non-ASCII character becomes '?', so it is safe to print after. */
 void companion_parse(char *raw, companion_msg_t *out);
