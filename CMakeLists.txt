@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 if(NOT CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_LIST_DIR}/cmake/aarch64.cmake")
 endif()
-project(BriansSoftwareWatchOS VERSION 1.0.0 LANGUAGES C ASM)
+project(BriansSoftwareWatchOS VERSION 1.0.1 LANGUAGES C ASM)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)

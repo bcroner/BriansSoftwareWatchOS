@@ -74,9 +74,8 @@ CI does the same on every push to `main` and on pull requests.
 - There is no storage: settings, notifications and totals are lost at power-off.
 - Companion messages are not authenticated or encrypted, and there are no
   acknowledgements. `run_qemu.sh` accepts them from this computer only.
-- The network check blocks the watch until it finishes or times out, and
-  packets that arrive meanwhile are lost. HTTP can be repeated once a minute,
-  because `bs_net` uses a fixed TCP source port. DHCP leases are not renewed.
+- The network check blocks the watch until it finishes or times out. Up to four
+  companion messages that arrive meanwhile are held and shown afterwards.
 
 ## License
 

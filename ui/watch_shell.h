@@ -10,8 +10,4 @@ void watch_shell_set_network(int up);
 /* Advances timers and redraws if anything visible changed. */
 void watch_shell_update(void);
 
-/* Provided by the kernel: bracket blocking bs_net calls so they time out in
- * seconds rather than in loop iterations. */
-void net_set_blocking(int on);
-
 #endif

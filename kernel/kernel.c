@@ -35,32 +35,15 @@ int uart_getc_nonblocking(void) {
     return (int)(*UART0_DR & 0xFFu);
 }
 
-/* bs_net's timeouts are counts of empty receive polls, so how long they last
- * depends on CPU speed and compiler flags. Making each empty poll take a fixed
- * time turns them into real timeouts. */
-static uint32_t rx_poll_ns;
-
-static int nic_recv(void *buf, uint32_t max_len) {
-    int n = virtio_net_recv(buf, max_len);
-    if (n == 0 && rx_poll_ns) plat_delay_ns(rx_poll_ns);
-    return n;
-}
-
-void net_set_blocking(int on) {
-    rx_poll_ns = on ? 150 : 0;      /* at least: DNS 6 s, TCP 4.5 s per step */
-}
-
 static int network_start(void) {
     static const bs_net_nic_ops_t ops = {
         .send_frame = virtio_net_send,
-        .recv_frame = nic_recv,
+        .recv_frame = virtio_net_recv,
         .get_mac = virtio_net_get_mac,
         .log = uart_puts,
     };
     if (virtio_net_init() != 0) return 0;
-    rx_poll_ns = 2500;              /* at least: DHCP 2 s, ARP 1 s per try */
     bs_net_init(&ops);
-    net_set_blocking(0);
     return 1;
 }
 

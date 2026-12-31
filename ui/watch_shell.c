@@ -7,6 +7,10 @@
 #include "../kernel/version.h"
 #include "bs_net.h"
 
+#ifndef BS_NET_ERR_TIMEOUT
+#error "BriansSoftwareNet is too old: update the checkout next to this repo, or run git submodule update --init"
+#endif
+
 #define C_WHITE  0x00FFFFFF
 #define C_GREY   0x008E8E93
 #define C_PANEL  0x00161F2C
@@ -67,7 +71,6 @@ static int64_t rtc_adjust;   /* seconds to add to the RTC to get UTC */
 static int net_up;
 static char dns_result_str[20];
 static char http_status_str[20];
-static uint64_t http_retry_ms;
 
 /* Health data. There is no sensor on this machine, so these stay empty until
  * the phone supplies them. */
@@ -201,10 +204,7 @@ static void run_network_probe(void) {
     render();
 
     uint32_t ip = 0;
-    net_set_blocking(1);
-    int dns = bs_net_dns_lookup("example.com", &ip);
-    net_set_blocking(0);
-    if (dns != 0) {
+    if (bs_net_dns_lookup("example.com", &ip) != 0) {
         put_str(dns_result_str, "DNS FAILED");
         put_str(http_status_str, "NOT TRIED");
         uart_puts("[Network] DNS failed\n");
@@ -213,29 +213,14 @@ static void run_network_probe(void) {
     bs_net_format_ip(ip, dns_result_str);
     render();
 
-    /* bs_net uses one fixed TCP source port, so the server (or NAT) refuses a
-     * new connection until it has forgotten the last one. */
-    uint64_t now = plat_ms();
-    if (now < http_retry_ms) {
-        put_str(put_int(put_str(http_status_str, "HTTP AGAIN IN "),
-                        (int)((http_retry_ms - now + 999) / 1000), 1), "S");
-    } else {
-        /* Big enough for the whole reply: bs_net leaves the connection open
-         * if the buffer fills first. */
-        static char resp[8192];
-        net_set_blocking(1);
-        int n = bs_net_http_get("example.com", "/", resp, sizeof(resp));
-        net_set_blocking(0);
-        if (n >= 0) http_retry_ms = plat_ms() + 60000;
-        /* "HTTP/1.1 200 ..." */
-        if (n >= 12 && resp[0] == 'H' && resp[4] == '/' && resp[8] == ' ') {
-            char *p = put_str(http_status_str, "HTTP ");
-            for (int i = 9; i < 12; i++) *p++ = resp[i];
-            *p = '\0';
-        } else {
-            put_str(http_status_str, n < 0 ? "CONNECT FAILED" : "NO RESPONSE");
-        }
-    }
+    static char resp[4096];
+    int status = 0;
+    int n = bs_net_http_get("example.com", "/", resp, sizeof(resp));
+    if (n >= 0 && bs_net_http_body(resp, n, &status) >= 0 && status > 0)
+        put_int(put_str(http_status_str, "HTTP "), status, 3);
+    else
+        put_str(http_status_str, n == BS_NET_ERR_CONNECT ? "CONNECT FAILED" :
+                                 n == BS_NET_ERR_TIMEOUT ? "TIMED OUT" : "BAD RESPONSE");
     uart_puts("[Network] example.com ");
     uart_puts(dns_result_str);
     uart_puts(" ");

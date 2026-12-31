@@ -34,11 +34,6 @@ uint64_t plat_ms(void) {
     return c / cntfrq * 1000 + c % cntfrq * 1000 / cntfrq;
 }
 
-void plat_delay_ns(uint32_t ns) {
-    uint64_t deadline = counter() + cntfrq * ns / 1000000000u;
-    while (counter() < deadline) {}
-}
-
 void plat_sleep_ms(uint32_t ms) {
     uint64_t deadline = counter() + cntfrq * ms / 1000;
     __asm__ volatile("msr cntv_cval_el0, %0; msr cntv_ctl_el0, %1; isb"
