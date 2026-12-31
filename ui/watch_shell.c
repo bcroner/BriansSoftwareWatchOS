@@ -1,12 +1,14 @@
 #include <stdint.h>
 #include "watch_shell.h"
 #include "tv_remote.h"
+#include "vision_link.h"
 #include "../kernel/platform.h"
 #include "../kernel/ramfb.h"
 #include "../kernel/timeutil.h"
 #include "../kernel/uart.h"
 #include "../kernel/version.h"
 #include "bs_net.h"
+#include "../link/bs_link.h"
 
 #ifndef BS_NET_ERR_TIMEOUT
 #error "BriansSoftwareNet is too old: update the checkout next to this repo, or run git submodule update --init"
@@ -35,12 +37,13 @@ typedef enum {
     SCREEN_WORKOUT       = 7,
     SCREEN_TIMER         = 8,
     SCREEN_SETTINGS      = 9,
-    SCREEN_TV_REMOTE     = 10
+    SCREEN_TV_REMOTE     = 10,
+    SCREEN_VISION        = 11
 } watch_screen_t;
 
 static const char *const screen_names[] = {
     "FACE", "GRID", "ACTIVITY", "NETWORK", "HEART", "STOPWATCH",
-    "NOTIFICATIONS", "WORKOUT", "TIMER", "SETTINGS", "TVREMOTE"
+    "NOTIFICATIONS", "WORKOUT", "TIMER", "SETTINGS", "TVREMOTE", "VISION"
 };
 
 static const struct {
@@ -57,6 +60,7 @@ static const struct {
     {"ACTIVITY",   0x00C2185B, SCREEN_ACTIVITY},
     {"SETTINGS",   C_GREY,     SCREEN_SETTINGS},
     {"TV REMOTE",  0x005856D6, SCREEN_TV_REMOTE},
+    {"VISION",     0x00B8860B, SCREEN_VISION},
 };
 #define APP_COUNT ARRAY_LEN(apps)
 
@@ -68,6 +72,7 @@ static uint64_t last_frame_key;
 /* Settings (held in RAM; there is no storage driver yet) */
 static int face_theme, clock_24h, brightness, setting_index;
 static int utc_offset_min;
+static int utc_offset_known; /* set by the phone or by hand, not just the default */
 static int64_t rtc_adjust;   /* seconds to add to the RTC to get UTC */
 
 /* Network screen */
@@ -103,8 +108,10 @@ static int timer_minutes, timer_ringing;
 /* Notifications, newest first */
 #define NOTIF_MAX     8
 #define NOTIF_VISIBLE 3
-static struct { char title[NOTIF_TITLE_MAX]; char body[NOTIF_BODY_MAX]; } notifs[NOTIF_MAX];
-static int notif_count, notif_selected;
+static struct { int id; char title[NOTIF_TITLE_MAX]; char body[NOTIF_BODY_MAX]; } notifs[NOTIF_MAX];
+static int notif_count, notif_selected, notif_last_id;
+
+static int being_found;     /* the headset asked the watch to show itself */
 
 /* ---- helpers ---------------------------------------------------------- */
 
@@ -232,33 +239,95 @@ static void run_network_probe(void) {
     uart_puts("\n");
 }
 
+static void vision_send_message(int i) {
+    char ev[BS_LINK_PAYLOAD_MAX] = "MSG|";
+    bs_link_add_int(ev, notifs[i].id);
+    bs_link_add(ev, "|");
+    bs_link_add(ev, notifs[i].title);
+    bs_link_add(ev, "|");
+    bs_link_add(ev, notifs[i].body);
+    vision_link_event(ev);
+}
+
 static void notif_add(const companion_msg_t *m) {
     if (notif_count < NOTIF_MAX) notif_count++;   /* else the oldest drops off */
     for (int i = notif_count - 1; i > 0; i--) notifs[i] = notifs[i - 1];
     put_str(notifs[0].title, m->title);
     put_str(notifs[0].body, m->body);
+    notifs[0].id = ++notif_last_id;
     notif_selected = 0;
+    vision_send_message(0);
 }
 
-static void notif_clear_selected(void) {
-    if (!notif_count) return;
+static void notif_clear(int at) {
+    char ev[BS_LINK_PAYLOAD_MAX] = "GONE|";
+    if (at >= notif_count) return;
     uart_puts("[Messages] cleared: ");
-    uart_puts(notifs[notif_selected].title);
+    uart_puts(notifs[at].title);
     uart_puts("\n");
+    bs_link_add_int(ev, notifs[at].id);
+    vision_link_event(ev);
     notif_count--;
-    for (int i = notif_selected; i < notif_count; i++) notifs[i] = notifs[i + 1];
+    for (int i = at; i < notif_count; i++) notifs[i] = notifs[i + 1];
+    if (notif_selected > at) notif_selected--;
     if (notif_selected >= notif_count) notif_selected = notif_count ? notif_count - 1 : 0;
+}
+
+/* Something the headset asks for; the list is in vision_link.c. */
+static void on_vision_event(const char *ev) {
+    int32_t n;
+    uart_puts("[Vision] ");
+    uart_puts(ev);
+    uart_puts("\n");
+    if (bs_link_is(ev, "CLEAR") && bs_link_ints(ev, 1, &n, 1)) {
+        for (int i = 0; i < notif_count; i++) if (notifs[i].id == n) { notif_clear(i); break; }
+    } else if (bs_link_is(ev, "NOTE")) {
+        char text[BS_LINK_PAYLOAD_MAX];
+        companion_msg_t m;
+        bs_link_field(ev, 1, 1, text, sizeof(text));
+        companion_parse(text, &m);
+        /* a note is only ever a note, whatever it starts with */
+        if (m.kind == COMPANION_NOTIFY) watch_shell_on_companion_msg(&m);
+    } else if (bs_link_is(ev, "WORKOUT")) {
+        span_toggle(&workout);
+    } else if (bs_link_is(ev, "TIMER")) {
+        if (!timer_ringing) span_toggle(&timer);
+    } else if (bs_link_is(ev, "SILENCE")) {
+        timer_ringing = 0;
+    } else if (bs_link_is(ev, "FIND") && bs_link_ints(ev, 1, &n, 1)) {
+        being_found = n == 1;
+    }
+    dirty = 1;
+}
+
+/* What the headset shows about the watch. */
+static void vision_tell_state(void) {
+    const int v[] = {
+        hr_is_fresh() ? hr_bpm : 0, act_move, act_exercise, act_stand, utc_offset_min, utc_offset_known,
+        workout.running ? 1 : span_ms(&workout) ? 2 : 0, (int)(span_ms(&workout) / 1000),
+        timer_ringing ? 3 : timer.running ? 1 : span_ms(&timer) ? 2 : 0, (int)((timer_left_ms() + 999) / 1000),
+        being_found,
+    };
+    char s[BS_LINK_PAYLOAD_MAX] = "W";
+    for (int i = 0; i < ARRAY_LEN(v); i++) {
+        bs_link_add(s, "|");
+        bs_link_add_int(s, v[i]);
+    }
+    vision_link_state(s);
 }
 
 void watch_shell_on_companion_msg(const companion_msg_t *m) {
     switch (m->kind) {
     case COMPANION_NOTIFY:
         notif_add(m);
-        if (!timer_ringing) go_to(SCREEN_NOTIFICATIONS);
+        /* While the watch steers the headset, the message shows up there. */
+        if (!timer_ringing && !(current_screen == SCREEN_VISION && vision_link_status()->paired))
+            go_to(SCREEN_NOTIFICATIONS);
         break;
     case COMPANION_TIME:
         rtc_adjust = m->arg[0] - (int64_t)plat_rtc_seconds();
         utc_offset_min = (int)m->arg[1];
+        utc_offset_known = 1;
         uart_puts("[clock] set by phone\n");
         break;
     case COMPANION_HEART_RATE:
@@ -280,6 +349,7 @@ void watch_shell_on_companion_msg(const companion_msg_t *m) {
 
 void watch_shell_set_network(int up) {
     net_up = up;
+    if (up) vision_link_start((plat_rtc_seconds() * 2654435761u) ^ ((uint32_t)plat_ms() << 20));
     dirty = 1;
 }
 
@@ -299,6 +369,7 @@ static void setting_activate(void) {
     case 1: clock_24h = !clock_24h; break;
     case 2:
         utc_offset_min += 30;
+        utc_offset_known = 1;
         if (utc_offset_min > 840) utc_offset_min = -720;
         break;
     case 3: brightness = brightness > 25 ? brightness - 25 : 100; break;
@@ -350,6 +421,9 @@ static void crown(int dir) {   /* -1 = up (W), +1 = down (S) */
     case SCREEN_TV_REMOTE:
         tv_remote_press(dir < 0 ? TV_UP : TV_DOWN);
         break;
+    case SCREEN_VISION:
+        vision_link_event(dir < 0 ? "KEY|PREV" : "KEY|NEXT");
+        break;
     case SCREEN_WORKOUT:
         if (dir > 0 && span_ms(&workout)) {
             int mins = (int)(span_ms(&workout) / 60000);
@@ -370,11 +444,12 @@ static void enter(void) {
     switch (current_screen) {
     case SCREEN_APP_GRID:      go_to(apps[crown_index].screen); break;
     case SCREEN_NETWORK:       run_network_probe(); break;
-    case SCREEN_NOTIFICATIONS: notif_clear_selected(); break;
+    case SCREEN_NOTIFICATIONS: notif_clear(notif_selected); break;
     case SCREEN_WORKOUT:       span_toggle(&workout); break;
     case SCREEN_TIMER:         span_toggle(&timer); break;
     case SCREEN_SETTINGS:      setting_activate(); break;
     case SCREEN_TV_REMOTE:     tv_remote_press(TV_SELECT); break;
+    case SCREEN_VISION:        vision_link_event("KEY|PINCH"); break;
     case SCREEN_STOPWATCH:
         span_toggle(&stopwatch);
         uart_puts(stopwatch.running ? "[Stopwatch] Started\n" : "[Stopwatch] Paused\n");
@@ -399,6 +474,27 @@ static int tv_key(char key) {
     return 0;
 }
 
+/* The same for the Vision screen. */
+static int vision_key(char key) {
+    static const struct { char key; const char *event; } map[] = {
+        {'a', "KEY|LEFT"}, {'d', "KEY|RIGHT"}, {'k', "KEY|UP"}, {'j', "KEY|DOWN"},
+        {'b', "KEY|HOME"}, {'\b', "KEY|HOME"}, {0x7F, "KEY|HOME"}, {'r', "KEY|CENTER"},
+        {'-', "KEY|LESS"}, {'=', "KEY|MORE"}, {'+', "KEY|MORE"},
+    };
+    if (key == 'x') {
+        vision_link_enable(!vision_link_status()->enabled);
+        uart_puts(vision_link_status()->enabled ? "[Vision] on\n" : "[Vision] off\n");
+        return 1;
+    }
+    for (int i = 0; i < ARRAY_LEN(map); i++) {
+        if (map[i].key == key) {
+            vision_link_event(map[i].event);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void watch_shell_handle_key(char key) {
     if (key >= 'A' && key <= 'Z') key = (char)(key - 'A' + 'a');
     dirty = 1;
@@ -407,10 +503,16 @@ void watch_shell_handle_key(char key) {
         uart_puts("[Timer] dismissed\n");
         return;
     }
+    if (being_found) {
+        being_found = 0;
+        uart_puts("[Vision] found\n");
+        return;
+    }
     if (key == ' ' || key == '\t') {
         go_to(current_screen >= SCREEN_HEART_RATE ? SCREEN_APP_GRID
                                                   : (watch_screen_t)((current_screen + 1) % 4));
-    } else if (current_screen == SCREEN_TV_REMOTE && tv_key(key)) {
+    } else if ((current_screen == SCREEN_TV_REMOTE && tv_key(key)) ||
+               (current_screen == SCREEN_VISION && vision_key(key))) {
         /* sent */
     } else if (key == 'w' || key == 'k') {
         crown(-1);
@@ -622,10 +724,10 @@ static void render_timer(void) {
     fb_draw_string(24, 436, "ENTER:START-STOP", C_GREY, 2);
 }
 
-static void render_timer_alarm(void) {
+static void render_alarm(const char *text, uint32_t bright, uint32_t dark) {
     int on = (plat_ms() / 500) & 1;
-    fb_fill_rect(16, 16, 364, 452, on ? 0x00AF52DE : 0x00301640);
-    draw_centered(170, "TIME'S UP", C_WHITE, 5);
+    fb_fill_rect(16, 16, 364, 452, on ? bright : dark);
+    draw_centered(170, text, C_WHITE, 5);
     draw_centered(250, "ANY KEY TO DISMISS", C_WHITE, 2);
 }
 
@@ -724,6 +826,43 @@ static void render_tv_remote(void) {
     fb_draw_string(24, 436, "SPACE:BACK TO APP GRID", C_GREY, 2);
 }
 
+static void render_vision(void) {
+    const vision_status_t *v = vision_link_status();
+    int live = net_up && v->paired;
+    char buf[48];
+    fb_draw_string(28, 28, "VISION", 0x00D9A520, 3);
+
+    fb_fill_rect(26, 66, 344, 112, C_PANEL);
+    if (!net_up) {
+        fb_draw_string(38, 80, "NO NETWORK", C_GREY, 2);
+    } else if (!v->enabled) {
+        fb_draw_string(38, 80, "TURNED OFF", C_GREY, 2);
+        fb_draw_string(38, 106, "X: TURN ON", C_GREY, 2);
+    } else if (!v->connected) {
+        fb_draw_string(38, 80, "LOOKING FOR VISION...", C_ORANGE, 2);
+        draw_wrapped(38, 106, "START BRIANSSOFTWAREVISIONOS NEARBY", 27, 3, C_GREY);
+    } else if (!v->paired) {
+        put_str(put_str(buf, "CODE "), v->code);
+        fb_draw_string(38, 76, buf, C_WHITE, 4);
+        draw_wrapped(38, 118, "IN VISION: OPEN WATCH AND ALLOW THIS CODE", 27, 3, C_GREY);
+    } else {
+        fb_draw_string(38, 80, v->window[0] ? v->window : "CONNECTED", C_GREEN, 2);
+        put_str(put_int(buf, v->immersion, 1), "%");
+        fb_draw_string(358 - str_len(buf) * 12, 80, buf, C_GREY, 2);
+        draw_wrapped(38, 110, v->control[0] ? v->control : "W-S TO CHOOSE", 27, 3, v->control[0] ? C_WHITE : C_GREY);
+    }
+
+    static const struct { const char *key, *does; } help[] = {
+        {"W-S", "CHOOSE"}, {"ENTER", "PINCH"}, {"A-D", "TURN HEAD"}, {"K-J", "SCROLL"},
+        {"- +", "IMMERSION"}, {"B", "HOME"}, {"R", "RECENTER"},
+    };
+    for (int i = 0; i < ARRAY_LEN(help); i++) {
+        fb_draw_string(38, 200 + i * 32, help[i].key, live ? accent() : 0x00505058, 2);
+        fb_draw_string(130, 200 + i * 32, help[i].does, live ? C_WHITE : 0x00505058, 2);
+    }
+    fb_draw_string(24, 436, v->enabled ? "SPACE:BACK    X:TURN OFF" : "SPACE:BACK TO APP GRID", C_GREY, 2);
+}
+
 static void render_settings(void) {
     static const char *const names[SETTING_COUNT] = {
         "THEME", "CLOCK", "UTC", "BRIGHTNESS", "POWER OFF"
@@ -752,7 +891,8 @@ static void render_settings(void) {
 
 static void render(void) {
     render_bezel_and_crown();
-    if (timer_ringing) render_timer_alarm();
+    if (timer_ringing) render_alarm("TIME'S UP", 0x00AF52DE, 0x00301640);
+    else if (being_found) render_alarm("OVER HERE", 0x00D9A520, 0x00403010);
     else switch (current_screen) {
     case SCREEN_WATCH_FACE:    render_watch_face(); break;
     case SCREEN_APP_GRID:      render_app_grid(); break;
@@ -765,13 +905,14 @@ static void render(void) {
     case SCREEN_TIMER:         render_timer(); break;
     case SCREEN_SETTINGS:      render_settings(); break;
     case SCREEN_TV_REMOTE:     render_tv_remote(); break;
+    case SCREEN_VISION:        render_vision(); break;
     }
     fb_present(brightness);
 }
 
 /* Changes whenever the current screen would look different without input. */
 static uint64_t frame_key(void) {
-    if (timer_ringing) return plat_ms() / 500;
+    if (timer_ringing || being_found) return plat_ms() / 500;
     switch (current_screen) {
     case SCREEN_WATCH_FACE: return (uint64_t)(local_seconds() / 60) * 2 + (uint64_t)hr_is_fresh();
     case SCREEN_HEART_RATE: return hr_is_fresh() ? plat_ms() / 50 : 0;
@@ -788,6 +929,21 @@ void watch_shell_update(void) {
         int was = tv_remote_status()->connected;
         if (tv_remote_poll((uint32_t)plat_ms())) dirty = 1;
         if (tv_remote_status()->connected != was) uart_puts(was ? "[TV] lost\n" : "[TV] connected\n");
+    }
+    if (net_up) {
+        vision_status_t was = *vision_link_status();
+        vision_tell_state();
+        if (vision_link_poll((uint32_t)plat_ms(), on_vision_event) && current_screen == SCREEN_VISION) dirty = 1;
+        const vision_status_t *v = vision_link_status();
+        if (v->connected != was.connected) uart_puts(was.connected ? "[Vision] lost\n" : "[Vision] connected\n");
+        if (v->pairings != was.pairings) {
+            uart_puts("[Vision] paired\n");
+            char sync[BS_LINK_PAYLOAD_MAX] = "SYNC|";
+            bs_link_add_int(sync, notif_count);
+            vision_link_event(sync);
+            for (int i = notif_count - 1; i >= 0; i--) vision_send_message(i);
+        }
+        if (!v->connected && being_found) { being_found = 0; dirty = 1; }
     }
     if (timer.running && timer_left_ms() == 0) {
         span_reset(&timer);

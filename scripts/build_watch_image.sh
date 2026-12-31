@@ -39,7 +39,8 @@ mkdir -p build
     -nostdlib -static -no-pie -T kernel/linker.ld \
     -Wl,--no-warn-rwx-segments -Wl,--build-id=none \
     kernel/boot.S kernel/kernel.c kernel/platform.c kernel/libc.c \
-    kernel/timeutil.c kernel/ramfb.c ui/companion.c ui/tv_remote.c ui/watch_shell.c \
+    kernel/timeutil.c kernel/ramfb.c ui/companion.c ui/tv_remote.c \
+    ui/vision_link.c link/bs_link.c ui/watch_shell.c \
     "$SHARED_DIR/drivers/virtio_kbd.c" "$SHARED_DIR/drivers/virtio_net.c" \
     "$SHARED_DIR/src/bs_net.c" \
     -o build/bwatchos.elf
