@@ -1,0 +1,6 @@
+/build/*
+!/build/bwatchos.bin
+!/build/bwatchos.elf
+/cmake-build*/
+__pycache__/
+.DS_Store

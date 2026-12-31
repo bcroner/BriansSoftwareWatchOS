@@ -1,0 +1,37 @@
+name: Build and boot
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-system-arm cmake
+      - name: Build
+        run: EXTRA_CFLAGS=-Werror ./scripts/build_watch_image.sh
+      - name: Test
+        run: ./tests/run.sh --shots shots
+      - name: CMake build
+        run: cmake -S . -B cmake-build && cmake --build cmake-build
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bwatchos
+          path: |
+            build/bwatchos.bin
+            build/bwatchos.elf
+            shots
