@@ -1,185 +1,421 @@
 #include <stdint.h>
+#include "watch_shell.h"
+#include "../kernel/platform.h"
 #include "../kernel/ramfb.h"
+#include "../kernel/timeutil.h"
 #include "../kernel/uart.h"
-#include "../kernel/net.h"
+#include "../kernel/version.h"
+#include "bs_net.h"
+
+#define C_WHITE  0x00FFFFFF
+#define C_GREY   0x008E8E93
+#define C_PANEL  0x00161F2C
+#define C_RED    0x00FF3B30
+#define C_GREEN  0x0034C759
+#define C_BLUE   0x00007AFF
+#define C_CYAN   0x005AC8FA
+#define C_ORANGE 0x00FF9500
+
+#define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 typedef enum {
     SCREEN_WATCH_FACE    = 0,
     SCREEN_APP_GRID      = 1,
     SCREEN_ACTIVITY      = 2,
     SCREEN_NETWORK       = 3,
+    /* Everything from here on is a sub-app: SPACE returns to the grid. */
     SCREEN_HEART_RATE    = 4,
     SCREEN_STOPWATCH     = 5,
-    SCREEN_NOTIFICATIONS = 6
+    SCREEN_NOTIFICATIONS = 6,
+    SCREEN_WORKOUT       = 7,
+    SCREEN_TIMER         = 8,
+    SCREEN_SETTINGS      = 9
 } watch_screen_t;
 
-static watch_screen_t current_screen = SCREEN_WATCH_FACE;
-static int crown_index = 0;
-static int face_theme = 0;
-
-/* Network screen state */
-static char dns_result_str[32] = "PRESS ENTER TO TEST";
-static char http_status_str[32] = "READY";
-
-/* Heart Rate ECG state */
-static uint32_t bpm_current = 72;
-static uint32_t ecg_phase = 0;
-
-/* Stopwatch state (in tenths of a second) */
-static int sw_running = 0;
-static uint32_t sw_tenths = 0;
-static uint32_t sw_lap_tenths = 0;
-
-/* BriansPhone Companion Notification Drawer state */
-static int notif_selected = 0;
-static int notif_count = 3;
-static const char *notif_titles[3] = {
-    "BRIANSPHONE SYNC",
-    "MESSAGES: SOPHIE",
-    "ACTIVITY GOAL"
-};
-static const char *notif_bodies[3] = {
-    "CONNECTED VIA BLE-IPC",
-    "LUNCH AT 12:30 PM?",
-    "MOVE RING 80% COMPLETE"
+static const char *const screen_names[] = {
+    "FACE", "GRID", "ACTIVITY", "NETWORK", "HEART", "STOPWATCH",
+    "NOTIFICATIONS", "WORKOUT", "TIMER", "SETTINGS"
 };
 
-static const char *app_names[6] = {
-    "HEART RATE",
-    "WORKOUT",
-    "NETWORK",
-    "MESSAGES",
-    "TIMER",
-    "SETTINGS"
+static const struct {
+    const char *name;
+    uint32_t color;
+    watch_screen_t screen;
+} apps[] = {
+    {"HEART RATE", C_RED,      SCREEN_HEART_RATE},
+    {"WORKOUT",    C_GREEN,    SCREEN_WORKOUT},
+    {"NETWORK",    C_BLUE,     SCREEN_NETWORK},
+    {"MESSAGES",   0x00328CC8, SCREEN_NOTIFICATIONS},
+    {"STOPWATCH",  C_ORANGE,   SCREEN_STOPWATCH},
+    {"TIMER",      0x00AF52DE, SCREEN_TIMER},
+    {"ACTIVITY",   0x00C2185B, SCREEN_ACTIVITY},
+    {"SETTINGS",   C_GREY,     SCREEN_SETTINGS},
 };
+#define APP_COUNT ARRAY_LEN(apps)
 
-static const uint32_t app_colors[6] = {
-    0x00FF3B30,
-    0x0034C759,
-    0x00007AFF,
-    0x005AC8FA,
-    0x00FF9500,
-    0x008E8E93
-};
+static watch_screen_t current_screen;
+static int crown_index;
+static int dirty;
+static uint64_t last_frame_key;
 
-static void format_uint2(uint32_t v, char out[3]) {
-    out[0] = (char)('0' + ((v / 10) % 10));
-    out[1] = (char)('0' + (v % 10));
-    out[2] = '\0';
+/* Settings (held in RAM; there is no storage driver yet) */
+static int face_theme, clock_24h, brightness, setting_index;
+static int utc_offset_min;
+static int64_t rtc_adjust;   /* seconds to add to the RTC to get UTC */
+
+/* Network screen */
+static int net_up;
+static char dns_result_str[20];
+static char http_status_str[20];
+static uint64_t http_retry_ms;
+
+/* Health data. There is no sensor on this machine, so these stay empty until
+ * the phone supplies them. */
+#define HR_FRESH_MS 60000u
+static int hr_bpm;
+static uint64_t hr_at_ms;
+static int act_move, act_exercise, act_stand;
+static int act_day;          /* day number the totals belong to */
+#define GOAL_MOVE     600
+#define GOAL_EXERCISE 30
+#define GOAL_STAND    12
+
+/* A pausable elapsed-time counter */
+typedef struct {
+    int running;
+    uint64_t started_ms, banked_ms;
+} span_t;
+
+static span_t stopwatch, workout;
+static uint64_t sw_lap_ms, sw_lap_mark;
+static int sw_lap_count;
+
+/* Countdown timer */
+static span_t timer;
+static int timer_minutes, timer_ringing;
+
+/* Notifications, newest first */
+#define NOTIF_MAX     8
+#define NOTIF_VISIBLE 3
+static struct { char title[NOTIF_TITLE_MAX]; char body[NOTIF_BODY_MAX]; } notifs[NOTIF_MAX];
+static int notif_count, notif_selected;
+
+/* ---- helpers ---------------------------------------------------------- */
+
+static char *put_str(char *p, const char *s) {
+    while (*s) *p++ = *s++;
+    *p = '\0';
+    return p;
 }
+
+static char *put_int(char *p, int v, int min_digits) {
+    char tmp[12];
+    int n = 0;
+    if (v < 0) { *p++ = '-'; v = -v; }
+    do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v || n < min_digits);
+    while (n) *p++ = tmp[--n];
+    *p = '\0';
+    return p;
+}
+
+static int str_len(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void draw_centered(int y, const char *s, uint32_t color, int scale) {
+    int w = str_len(s) * 6 * scale - scale;
+    fb_draw_string((FB_WIDTH - w) / 2, y, s, color, scale);
+}
+
+static uint64_t span_ms(const span_t *s) {
+    return s->banked_ms + (s->running ? plat_ms() - s->started_ms : 0);
+}
+
+static void span_toggle(span_t *s) {
+    if (s->running) s->banked_ms = span_ms(s);
+    else s->started_ms = plat_ms();
+    s->running = !s->running;
+}
+
+static void span_reset(span_t *s) {
+    s->running = 0;
+    s->banked_ms = 0;
+}
+
+/* MM:SS, or H:MM:SS from an hour up */
+static char *put_clock(char *p, uint64_t ms) {
+    int sec = (int)(ms / 1000);
+    if (sec >= 3600) { p = put_int(p, sec / 3600, 1); *p++ = ':'; }
+    p = put_int(p, sec / 60 % 60, 2);
+    *p++ = ':';
+    return put_int(p, sec % 60, 2);
+}
+
+static int64_t local_seconds(void) {
+    return (int64_t)plat_rtc_seconds() + rtc_adjust + (int64_t)utc_offset_min * 60;
+}
+
+static int hr_is_fresh(void) {
+    return hr_bpm && plat_ms() - hr_at_ms < HR_FRESH_MS;
+}
+
+/* Activity totals belong to one local day. */
+static void roll_activity_day(void) {
+    int day = (int)(local_seconds() / 86400);
+    if (day != act_day) {
+        act_day = day;
+        act_move = act_exercise = act_stand = 0;
+        dirty = 1;
+    }
+}
+
+static uint64_t timer_left_ms(void) {
+    uint64_t total = (uint64_t)timer_minutes * 60000, used = span_ms(&timer);
+    return used >= total ? 0 : total - used;
+}
+
+static void go_to(watch_screen_t s) {
+    current_screen = s;
+    dirty = 1;
+    uart_puts("[shell] screen=");
+    uart_puts(screen_names[s]);
+    uart_puts("\n");
+}
+
+static void render(void);
+
+/* ---- events ----------------------------------------------------------- */
 
 static void run_network_probe(void) {
-    uart_puts("[Network] Running nslookup example.com...\n");
-    uint32_t resolved = 0;
-    if (net_dns_lookup("example.com", &resolved) == 0) {
-        net_format_ip(resolved, dns_result_str);
-        uart_puts("[nslookup] example.com -> ");
-        uart_puts(dns_result_str);
-        uart_puts("\n");
-    } else {
-        const char *err = "DNS TIMEOUT";
-        for (int i = 0; i < 12; i++) dns_result_str[i] = err[i];
+    if (!net_up) {
+        put_str(dns_result_str, "NO NETWORK");
+        put_str(http_status_str, "NO NETWORK");
+        uart_puts("[Network] no network device\n");
+        return;
     }
+    /* The lookup blocks, so say what is happening first. */
+    put_str(dns_result_str, "LOOKING UP...");
+    put_str(http_status_str, "WAITING...");
+    render();
 
-    static char body[1024];
-    int rx = net_http_get("example.com", "/", body, sizeof(body));
-    if (rx > 0) {
-        const char *ok = "HTTP 200 OK";
-        for (int i = 0; i < 12; i++) http_status_str[i] = ok[i];
-    } else {
-        const char *fail = "HTTP ERR";
-        for (int i = 0; i < 9; i++) http_status_str[i] = fail[i];
+    uint32_t ip = 0;
+    net_set_blocking(1);
+    int dns = bs_net_dns_lookup("example.com", &ip);
+    net_set_blocking(0);
+    if (dns != 0) {
+        put_str(dns_result_str, "DNS FAILED");
+        put_str(http_status_str, "NOT TRIED");
+        uart_puts("[Network] DNS failed\n");
+        return;
     }
+    bs_net_format_ip(ip, dns_result_str);
+    render();
+
+    /* bs_net uses one fixed TCP source port, so the server (or NAT) refuses a
+     * new connection until it has forgotten the last one. */
+    uint64_t now = plat_ms();
+    if (now < http_retry_ms) {
+        put_str(put_int(put_str(http_status_str, "HTTP AGAIN IN "),
+                        (int)((http_retry_ms - now + 999) / 1000), 1), "S");
+    } else {
+        /* Big enough for the whole reply: bs_net leaves the connection open
+         * if the buffer fills first. */
+        static char resp[8192];
+        net_set_blocking(1);
+        int n = bs_net_http_get("example.com", "/", resp, sizeof(resp));
+        net_set_blocking(0);
+        if (n >= 0) http_retry_ms = plat_ms() + 60000;
+        /* "HTTP/1.1 200 ..." */
+        if (n >= 12 && resp[0] == 'H' && resp[4] == '/' && resp[8] == ' ') {
+            char *p = put_str(http_status_str, "HTTP ");
+            for (int i = 9; i < 12; i++) *p++ = resp[i];
+            *p = '\0';
+        } else {
+            put_str(http_status_str, n < 0 ? "CONNECT FAILED" : "NO RESPONSE");
+        }
+    }
+    uart_puts("[Network] example.com ");
+    uart_puts(dns_result_str);
+    uart_puts(" ");
+    uart_puts(http_status_str);
+    uart_puts("\n");
 }
 
-static char live_companion_title[32] = "BRIANSPHONE SYNC";
-static char live_companion_body[32]  = "UDP :5555 LISTENING";
-
-void watch_shell_on_companion_msg(const char *msg) {
-    int i = 0;
-    while (msg[i] && msg[i] != '\n' && msg[i] != '\r' && i < 24) {
-        live_companion_body[i] = msg[i];
-        i++;
-    }
-    live_companion_body[i] = '\0';
-    notif_titles[0] = live_companion_title;
-    notif_bodies[0] = live_companion_body;
-    if (notif_count == 0) notif_count = 1;
-    current_screen = SCREEN_NOTIFICATIONS;
-}
-
-void watch_shell_init(void) {
-    notif_titles[0] = live_companion_title;
-    notif_bodies[0] = live_companion_body;
-    current_screen = SCREEN_WATCH_FACE;
-    crown_index = 0;
-    face_theme = 0;
-    sw_running = 0;
-    sw_tenths = 0;
+static void notif_add(const companion_msg_t *m) {
+    if (notif_count < NOTIF_MAX) notif_count++;   /* else the oldest drops off */
+    for (int i = notif_count - 1; i > 0; i--) notifs[i] = notifs[i - 1];
+    put_str(notifs[0].title, m->title);
+    put_str(notifs[0].body, m->body);
     notif_selected = 0;
 }
 
-void watch_shell_tick(uint32_t tick) {
-    ecg_phase = (ecg_phase + 2) % 64;
-    if ((tick % 5) == 0) {
-        bpm_current = 68 + (tick % 9);
+static void notif_clear_selected(void) {
+    if (!notif_count) return;
+    uart_puts("[Messages] cleared: ");
+    uart_puts(notifs[notif_selected].title);
+    uart_puts("\n");
+    notif_count--;
+    for (int i = notif_selected; i < notif_count; i++) notifs[i] = notifs[i + 1];
+    if (notif_selected >= notif_count) notif_selected = notif_count ? notif_count - 1 : 0;
+}
+
+void watch_shell_on_companion_msg(const companion_msg_t *m) {
+    switch (m->kind) {
+    case COMPANION_NOTIFY:
+        notif_add(m);
+        if (!timer_ringing) go_to(SCREEN_NOTIFICATIONS);
+        break;
+    case COMPANION_TIME:
+        rtc_adjust = m->arg[0] - (int64_t)plat_rtc_seconds();
+        utc_offset_min = (int)m->arg[1];
+        uart_puts("[clock] set by phone\n");
+        break;
+    case COMPANION_HEART_RATE:
+        hr_bpm = (int)m->arg[0];
+        hr_at_ms = plat_ms();
+        break;
+    case COMPANION_ACTIVITY:
+        roll_activity_day();
+        act_move = (int)m->arg[0];
+        act_exercise = (int)m->arg[1];
+        act_stand = (int)m->arg[2];
+        break;
+    default:
+        uart_puts("[companion] ignored: empty or malformed\n");
+        return;
     }
-    if (sw_running) {
-        sw_tenths += 2;
+    dirty = 1;
+}
+
+void watch_shell_set_network(int up) {
+    net_up = up;
+    dirty = 1;
+}
+
+void watch_shell_init(void) {
+    current_screen = SCREEN_WATCH_FACE;
+    brightness = 100;
+    timer_minutes = 5;
+    put_str(dns_result_str, "PRESS ENTER");
+    put_str(http_status_str, "READY");
+    act_day = (int)(local_seconds() / 86400);
+    dirty = 1;
+}
+
+static void setting_activate(void) {
+    switch (setting_index) {
+    case 0: face_theme = (face_theme + 1) % 3; break;
+    case 1: clock_24h = !clock_24h; break;
+    case 2:
+        utc_offset_min += 30;
+        if (utc_offset_min > 840) utc_offset_min = -720;
+        break;
+    case 3: brightness = brightness > 25 ? brightness - 25 : 100; break;
+    case 4:
+        uart_puts("\n[WatchOS] Shutting down...\n");
+        plat_power_off();
+    }
+}
+#define SETTING_COUNT 5
+
+static void crown(int dir) {   /* -1 = up (W), +1 = down (S) */
+    switch (current_screen) {
+    case SCREEN_WATCH_FACE:
+        face_theme = (face_theme + (dir < 0 ? 1 : 2)) % 3;
+        break;
+    case SCREEN_APP_GRID:
+        crown_index = (crown_index + APP_COUNT + dir) % APP_COUNT;
+        break;
+    case SCREEN_NOTIFICATIONS:
+        if (notif_count) notif_selected = (notif_selected + notif_count + dir) % notif_count;
+        break;
+    case SCREEN_SETTINGS:
+        setting_index = (setting_index + SETTING_COUNT + dir) % SETTING_COUNT;
+        break;
+    case SCREEN_STOPWATCH:
+        if (dir < 0) {
+            if (!stopwatch.running) break;
+            uint64_t now = span_ms(&stopwatch);
+            sw_lap_ms = now - sw_lap_mark;
+            sw_lap_mark = now;
+            sw_lap_count++;
+            uart_puts("[Stopwatch] Lap recorded\n");
+        } else {
+            span_reset(&stopwatch);
+            sw_lap_ms = sw_lap_mark = 0;
+            sw_lap_count = 0;
+            uart_puts("[Stopwatch] Reset\n");
+        }
+        break;
+    case SCREEN_TIMER:
+        if (dir < 0) {
+            if (timer_minutes < 99) timer_minutes++;
+        } else if (span_ms(&timer)) {
+            span_reset(&timer);
+        } else if (timer_minutes > 1) {
+            timer_minutes--;
+        }
+        break;
+    case SCREEN_WORKOUT:
+        if (dir > 0 && span_ms(&workout)) {
+            int mins = (int)(span_ms(&workout) / 60000);
+            char buf[48];
+            put_str(put_int(put_str(buf, "[Workout] saved minutes="), mins, 1), "\n");
+            uart_puts(buf);
+            act_exercise += mins;
+            span_reset(&workout);
+            go_to(SCREEN_ACTIVITY);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void enter(void) {
+    switch (current_screen) {
+    case SCREEN_APP_GRID:      go_to(apps[crown_index].screen); break;
+    case SCREEN_NETWORK:       run_network_probe(); break;
+    case SCREEN_NOTIFICATIONS: notif_clear_selected(); break;
+    case SCREEN_WORKOUT:       span_toggle(&workout); break;
+    case SCREEN_TIMER:         span_toggle(&timer); break;
+    case SCREEN_SETTINGS:      setting_activate(); break;
+    case SCREEN_STOPWATCH:
+        span_toggle(&stopwatch);
+        uart_puts(stopwatch.running ? "[Stopwatch] Started\n" : "[Stopwatch] Paused\n");
+        break;
+    default:
+        break;
     }
 }
 
 void watch_shell_handle_key(char key) {
-    if (key == ' ' || key == '\t') {
-        /* Side Button: return to App Grid from any sub-app, or cycle main screens */
-        if (current_screen >= SCREEN_HEART_RATE) {
-            current_screen = SCREEN_APP_GRID;
-        } else {
-            current_screen = (watch_screen_t)((current_screen + 1) % 4);
-        }
-    } else if (key == 'w' || key == 'W' || key == 'k' || key == 'K') {
-        if (current_screen == SCREEN_WATCH_FACE) face_theme = (face_theme + 1) % 3;
-        else if (current_screen == SCREEN_APP_GRID) crown_index = (crown_index + 5) % 6;
-        else if (current_screen == SCREEN_NOTIFICATIONS && notif_count > 0) {
-            notif_selected = (notif_selected + notif_count - 1) % notif_count;
-        } else if (current_screen == SCREEN_STOPWATCH) {
-            sw_lap_tenths = sw_tenths;
-            uart_puts("[Stopwatch] Lap recorded\n");
-        }
-    } else if (key == 's' || key == 'S' || key == 'j' || key == 'J') {
-        if (current_screen == SCREEN_WATCH_FACE) face_theme = (face_theme + 2) % 3;
-        else if (current_screen == SCREEN_APP_GRID) crown_index = (crown_index + 1) % 6;
-        else if (current_screen == SCREEN_NOTIFICATIONS && notif_count > 0) {
-            notif_selected = (notif_selected + 1) % notif_count;
-        } else if (current_screen == SCREEN_STOPWATCH) {
-            sw_running = 0;
-            sw_tenths = 0;
-            sw_lap_tenths = 0;
-            uart_puts("[Stopwatch] Reset\n");
-        }
-    } else if (key == '\r' || key == '\n') {
-        if (current_screen == SCREEN_APP_GRID) {
-            if (crown_index == 0) current_screen = SCREEN_HEART_RATE;
-            else if (crown_index == 1) current_screen = SCREEN_ACTIVITY;
-            else if (crown_index == 2) current_screen = SCREEN_NETWORK;
-            else if (crown_index == 3) current_screen = SCREEN_NOTIFICATIONS;
-            else if (crown_index == 4) current_screen = SCREEN_STOPWATCH;
-        } else if (current_screen == SCREEN_NETWORK) {
-            run_network_probe();
-        } else if (current_screen == SCREEN_STOPWATCH) {
-            sw_running = !sw_running;
-            uart_puts(sw_running ? "[Stopwatch] Started\n" : "[Stopwatch] Paused\n");
-        } else if (current_screen == SCREEN_HEART_RATE) {
-            bpm_current = 76;
-            ecg_phase = 14;
-        } else if (current_screen == SCREEN_NOTIFICATIONS) {
-            if (notif_count > 0) {
-                notif_count--;
-                if (notif_selected >= notif_count && notif_count > 0) notif_selected = notif_count - 1;
-                uart_puts("[BriansPhone] Notification cleared\n");
-            }
-        }
+    if (key >= 'A' && key <= 'Z') key = (char)(key - 'A' + 'a');
+    dirty = 1;
+    if (timer_ringing) {       /* any key silences the timer */
+        timer_ringing = 0;
+        uart_puts("[Timer] dismissed\n");
+        return;
     }
+    if (key == ' ' || key == '\t') {
+        go_to(current_screen >= SCREEN_HEART_RATE ? SCREEN_APP_GRID
+                                                  : (watch_screen_t)((current_screen + 1) % 4));
+    } else if (key == 'w' || key == 'k') {
+        crown(-1);
+    } else if (key == 's' || key == 'j') {
+        crown(+1);
+    } else if (key == '\r' || key == '\n') {
+        enter();
+    }
+}
+
+/* ---- drawing ---------------------------------------------------------- */
+
+static uint32_t accent(void) {
+    static const uint32_t c[3] = {C_CYAN, C_GREEN, C_ORANGE};
+    return c[face_theme];
 }
 
 static void render_bezel_and_crown(void) {
@@ -189,188 +425,334 @@ static void render_bezel_and_crown(void) {
     fb_fill_rect(12, 12, 4, 460, 0x002B3545);
     fb_fill_rect(380, 12, 4, 460, 0x002B3545);
 
-    int crown_y = 110 + (crown_index * 14);
-    fb_fill_rect(386, crown_y, 8, 44, 0x005AC8FA);
-    fb_fill_rect(386, 265, 6, 70, 0x008E8E93);
+    fb_fill_rect(386, 110 + crown_index * 14, 8, 44, C_CYAN);
+    fb_fill_rect(386, 265, 6, 70, C_GREY);
 }
 
 static void render_watch_face(void) {
-    uint32_t accent = (face_theme == 0) ? 0x005AC8FA :
-                      (face_theme == 1) ? 0x0034C759 : 0x00FF9500;
+    static const char days[] = "SUNMONTUEWEDTHUFRISAT";
+    static const char months[] = "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC";
+    datetime_t t;
+    char buf[32], *p;
+    time_from_unix(local_seconds(), &t);
 
-    fb_draw_string(28, 28, "BRIANSWATCHOS", accent, 2);
-    fb_draw_string(305, 28, "98%", 0x0034C759, 2);
+    fb_draw_string(28, 28, "BRIANSWATCHOS", accent(), 2);
+    fb_draw_string(net_up ? 332 : 284, 28, net_up ? "NET" : "OFFLINE", net_up ? C_GREEN : C_GREY, 2);
 
-    fb_draw_string(82, 130, "10:40", 0x00FFFFFF, 8);
-    fb_draw_string(96, 205, "WED DEC 30", accent, 2);
+    int h = clock_24h ? t.hour : (t.hour + 11) % 12 + 1;
+    p = put_int(buf, h, clock_24h ? 2 : 1);
+    *p++ = ':';
+    put_int(p, t.minute, 2);
+    draw_centered(130, buf, C_WHITE, 8);
 
-    fb_fill_rect(28, 250, 340, 72, 0x00161F2C);
-    fb_draw_string(44, 274, "HR: 72 BPM", 0x00FF3B30, 3);
+    p = buf;
+    for (int i = 0; i < 3; i++) *p++ = days[t.weekday * 3 + i];
+    *p++ = ' ';
+    for (int i = 0; i < 3; i++) *p++ = months[(t.month - 1) * 3 + i];
+    *p++ = ' ';
+    p = put_int(p, t.day, 1);
+    if (!clock_24h) put_str(p, t.hour < 12 ? "  AM" : "  PM");
+    draw_centered(205, buf, accent(), 2);
 
-    fb_fill_rect(28, 336, 340, 72, 0x00161F2C);
-    fb_draw_string(44, 360, "NOTIFS: 3", 0x005AC8FA, 3);
+    fb_fill_rect(28, 250, 340, 72, C_PANEL);
+    p = put_str(buf, "HR: ");
+    put_str(hr_is_fresh() ? put_int(p, hr_bpm, 1) : put_str(p, "--"), " BPM");
+    fb_draw_string(44, 274, buf, C_RED, 3);
 
-    fb_draw_string(36, 434, "SPACE:APPS  W-S:THEME", 0x008E8E93, 2);
+    fb_fill_rect(28, 336, 340, 72, C_PANEL);
+    put_int(put_str(buf, "NOTIFS: "), notif_count, 1);
+    fb_draw_string(44, 360, buf, C_CYAN, 3);
+
+    fb_draw_string(36, 434, "SPACE:APPS  W-S:THEME", C_GREY, 2);
 }
 
 static void render_app_grid(void) {
-    fb_draw_string(28, 28, "APP GRID", 0x005AC8FA, 3);
-    for (int i = 0; i < 6; i++) {
-        int col = i % 2;
+    fb_draw_string(28, 28, "APP GRID", C_CYAN, 3);
+    for (int i = 0; i < APP_COUNT; i++) {
         int row = i / 2;
-        int x = 36 + col * 170 + ((row % 2) * 14);
-        int y = 84 + row * 114;
-        if (i == crown_index) fb_fill_rect(x - 6, y - 6, 152, 96, 0x00FFFFFF);
-        fb_fill_rect(x, y, 140, 84, app_colors[i]);
-        fb_draw_string(x + 12, y + 34, app_names[i], 0x00FFFFFF, 2);
+        int x = 36 + (i % 2) * 170 + ((row % 2) * 14);
+        int y = 74 + row * 88;
+        if (i == crown_index) fb_fill_rect(x - 5, y - 5, 150, 82, C_WHITE);
+        fb_fill_rect(x, y, 140, 72, apps[i].color);
+        fb_draw_string(x + 11, y + 29, apps[i].name, C_WHITE, 2);
     }
-    fb_draw_string(30, 436, "W-S:CROWN  ENTER:OPEN", 0x008E8E93, 2);
+    fb_draw_string(30, 436, "W-S:CROWN  ENTER:OPEN", C_GREY, 2);
+}
+
+static void activity_row(int y, const char *name, int v, int goal, const char *unit, uint32_t color) {
+    char buf[32];
+    char *p = put_int(put_str(buf, name), v, 1);
+    *p++ = '/';
+    put_str(put_int(p, goal, 1), unit);
+    fb_draw_string(56, y, buf, color, 2);
 }
 
 static void render_activity_rings(void) {
-    fb_draw_string(28, 28, "ACTIVITY RINGS", 0x0034C759, 2);
-    fb_draw_string(32, 90, "MOVE: 480-600 KCAL", 0x00FF3B30, 2);
-    fb_fill_rect(32, 118, 332, 34, 0x002C1618);
-    fb_fill_rect(32, 118, 265, 34, 0x00FF3B30);
+    fb_draw_string(28, 28, "ACTIVITY RINGS", C_GREEN, 2);
+    fb_draw_ring(198, 184, 122, 98, (uint32_t)act_move, GOAL_MOVE, C_RED, 0x002C1618);
+    fb_draw_ring(198, 184, 92, 68, (uint32_t)act_exercise, GOAL_EXERCISE, C_GREEN, 0x00162C1D);
+    fb_draw_ring(198, 184, 62, 38, (uint32_t)act_stand, GOAL_STAND, C_CYAN, 0x0016252C);
 
-    fb_draw_string(32, 185, "EXERCISE: 26-30 MIN", 0x0034C759, 2);
-    fb_fill_rect(32, 213, 332, 34, 0x00162C1D);
-    fb_fill_rect(32, 213, 288, 34, 0x0034C759);
+    activity_row(330, "MOVE ", act_move, GOAL_MOVE, " KCAL", C_RED);
+    activity_row(358, "EXERCISE ", act_exercise, GOAL_EXERCISE, " MIN", C_GREEN);
+    activity_row(386, "STAND ", act_stand, GOAL_STAND, " HRS", C_CYAN);
 
-    fb_draw_string(32, 280, "STAND: 11-12 HRS", 0x005AC8FA, 2);
-    fb_fill_rect(32, 308, 332, 34, 0x0016252C);
-    fb_fill_rect(32, 308, 304, 34, 0x005AC8FA);
-
-    fb_draw_string(36, 436, "SPACE:NETWORK SCREEN", 0x008E8E93, 2);
+    fb_draw_string(36, 436, "SPACE:NETWORK SCREEN", C_GREY, 2);
 }
 
 static void render_network_screen(void) {
-    const net_config_t *nc = net_get_config();
     char ip_buf[20], dns_buf[20];
-    net_format_ip(nc->local_ip, ip_buf);
-    net_format_ip(nc->dns_ip, dns_buf);
+    const bs_net_config_t *nc = bs_net_get_config();
+    if (net_up) {
+        bs_net_format_ip(nc->local_ip, ip_buf);
+        bs_net_format_ip(nc->dns_ip, dns_buf);
+    } else {
+        put_str(ip_buf, "NO DEVICE");
+        put_str(dns_buf, "--");
+    }
 
-    fb_draw_string(28, 28, "VIRTIO-NET + DNS", 0x00007AFF, 2);
+    fb_draw_string(28, 28, "VIRTIO-NET + DNS", C_BLUE, 2);
 
-    fb_fill_rect(26, 70, 344, 90, 0x00161F2C);
-    fb_draw_string(38, 84, "IP:", 0x008E8E93, 2);
-    fb_draw_string(86, 84, ip_buf, 0x0034C759, 2);
-    fb_draw_string(38, 120, "DNS:", 0x008E8E93, 2);
-    fb_draw_string(98, 120, dns_buf, 0x005AC8FA, 2);
+    fb_fill_rect(26, 70, 344, 90, C_PANEL);
+    fb_draw_string(38, 84, "IP:", C_GREY, 2);
+    fb_draw_string(86, 84, ip_buf, C_GREEN, 2);
+    if (net_up) fb_draw_string(290, 84, nc->dhcp_bound ? "DHCP" : "STATIC", C_GREY, 2);
+    fb_draw_string(38, 120, "DNS:", C_GREY, 2);
+    fb_draw_string(98, 120, dns_buf, C_CYAN, 2);
 
-    fb_fill_rect(26, 178, 344, 110, 0x00161F2C);
-    fb_draw_string(38, 192, "NSLOOKUP EXAMPLE.COM", 0x00FFFFFF, 2);
-    fb_draw_string(38, 232, dns_result_str, 0x00FF9500, 2);
+    fb_fill_rect(26, 178, 344, 110, C_PANEL);
+    fb_draw_string(38, 192, "NSLOOKUP EXAMPLE.COM", C_WHITE, 2);
+    fb_draw_string(38, 232, dns_result_str, C_ORANGE, 2);
 
-    fb_fill_rect(26, 306, 344, 80, 0x00161F2C);
-    fb_draw_string(38, 334, http_status_str, 0x0034C759, 2);
+    fb_fill_rect(26, 306, 344, 80, C_PANEL);
+    fb_draw_string(38, 334, http_status_str, C_GREEN, 2);
 
-    fb_draw_string(28, 436, "ENTER:NSLOOKUP+HTTP", 0x008E8E93, 2);
+    fb_draw_string(28, 436, "ENTER:NSLOOKUP+HTTP", C_GREY, 2);
 }
 
-static void render_heart_rate_ecg(void) {
-    /* 64-sample P-QRS-T cardiac waveform offset table */
-    static const int8_t ecg_wave[64] = {
-         0,  0,  0,  0, -4, -8, -4,  0,  0,  0,  8, -42, 24, -6,  0,  0,
-        -6, -12, -14, -8, 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+static void render_heart_rate(void) {
+    /* One stylised beat. It is drawn at the reported rate; it is not a
+     * recording, which is why the screen does not call it an ECG. */
+    static const int8_t beat[32] = {
          0,  0,  0,  0, -4, -8, -4,  0,  0,  0,  8, -42, 24, -6,  0,  0,
         -6, -12, -14, -8, 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
     };
+    int live = hr_is_fresh();
 
-    fb_draw_string(28, 28, "HEART RATE ECG", 0x00FF3B30, 2);
-
-    /* Live ECG Graph Container */
+    fb_draw_string(28, 28, "HEART RATE", C_RED, 2);
     fb_fill_rect(26, 72, 344, 170, 0x00180D10);
-    for (int gx = 40; gx < 360; gx += 32) {
-        fb_fill_rect(gx, 76, 1, 162, 0x0033181E);
+    for (int gx = 40; gx < 360; gx += 32) fb_fill_rect(gx, 76, 1, 162, 0x0033181E);
+
+    /* 32 samples per beat, bpm beats per minute */
+    uint32_t phase = live ? (uint32_t)(plat_ms() * (uint32_t)hr_bpm * 32 / 60000) : 0;
+    int prev = 166;
+    for (int i = 0; i < 110; i++) {
+        int y = 166 + (live ? beat[((uint32_t)i + phase) % 32] : 0);
+        if (!i) prev = y;
+        /* join each sample to the one before it */
+        fb_fill_rect(32 + i * 3, y < prev ? y : prev, 3,
+                     (y < prev ? prev - y : y - prev) + 3, live ? C_RED : 0x00602020);
+        prev = y;
     }
 
-    int base_y = 166;
-    for (int x = 0; x < 330; x += 3) {
-        uint32_t sample_idx = ((uint32_t)(x / 3) + ecg_phase) % 64;
-        int y = base_y + ecg_wave[sample_idx];
-        fb_fill_rect(32 + x, y, 4, 4, 0x00FF3B30);
-    }
+    char buf[8];
+    if (live) put_int(buf, hr_bpm, 1);
+    else put_str(buf, "--");
+    fb_draw_string(36, 276, buf, C_WHITE, 7);
+    fb_draw_string(180, 298, "BPM", C_RED, 3);
 
-    char bpm_str[4];
-    format_uint2(bpm_current, bpm_str);
-    fb_draw_string(36, 276, bpm_str, 0x00FFFFFF, 7);
-    fb_draw_string(140, 298, "BPM LIVE", 0x00FF3B30, 3);
-
-    fb_draw_string(32, 378, "SINUS RHYTHM NORMAL", 0x0034C759, 2);
-    fb_draw_string(32, 436, "ENTER:PULSE  SPACE:BACK", 0x008E8E93, 2);
+    fb_draw_string(32, 378, live ? "FROM PHONE" : "NO RECENT READING", live ? C_GREEN : C_GREY, 2);
+    fb_draw_string(32, 436, "SPACE:BACK", C_GREY, 2);
 }
 
 static void render_stopwatch(void) {
-    fb_draw_string(28, 28, "STOPWATCH", 0x00FF9500, 3);
+    char buf[24], *p;
+    uint64_t ms = span_ms(&stopwatch);
+    fb_draw_string(28, 28, "STOPWATCH", C_ORANGE, 3);
 
-    uint32_t total_sec = sw_tenths / 10;
-    uint32_t mins = (total_sec / 60) % 100;
-    uint32_t secs = total_sec % 60;
-    uint32_t tenths = sw_tenths % 10;
+    p = put_clock(buf, ms);
+    *p++ = '.';
+    put_int(p, (int)(ms / 100 % 10), 1);
+    fb_fill_rect(26, 106, 344, 110, C_PANEL);
+    draw_centered(138, buf, C_WHITE, 6);
 
-    char mm[3], ss[3], tt[2];
-    format_uint2(mins, mm);
-    format_uint2(secs, ss);
-    tt[0] = (char)('0' + tenths);
-    tt[1] = '\0';
+    if (sw_lap_count) {
+        p = put_int(put_str(buf, "LAP "), sw_lap_count, 1);
+        *p++ = ' ';
+        p = put_clock(p, sw_lap_ms);
+        *p++ = '.';
+        put_int(p, (int)(sw_lap_ms / 100 % 10), 1);
+    } else {
+        put_str(buf, "NO LAPS");
+    }
+    fb_draw_string(36, 250, buf, C_CYAN, 3);
+    fb_draw_string(36, 310, stopwatch.running ? "RUNNING" : ms ? "PAUSED" : "READY",
+                   stopwatch.running ? C_GREEN : C_ORANGE, 3);
 
-    char time_buf[12];
-    time_buf[0] = mm[0]; time_buf[1] = mm[1]; time_buf[2] = ':';
-    time_buf[3] = ss[0]; time_buf[4] = ss[1]; time_buf[5] = '.';
-    time_buf[6] = tt[0]; time_buf[7] = '\0';
+    fb_draw_string(24, 404, "ENTER:START-STOP  W:LAP", C_GREY, 2);
+    fb_draw_string(24, 436, "S:RESET      SPACE:BACK", C_GREY, 2);
+}
 
-    fb_fill_rect(26, 106, 344, 110, 0x00161F2C);
-    fb_draw_string(48, 138, time_buf, 0x00FFFFFF, 6);
+static void render_timer(void) {
+    char buf[24];
+    uint64_t used = span_ms(&timer);
+    fb_draw_string(28, 28, "TIMER", 0x00AF52DE, 3);
 
-    /* Lap readout */
-    uint32_t l_sec = sw_lap_tenths / 10;
-    char l_mm[3], l_ss[3];
-    format_uint2((l_sec / 60) % 100, l_mm);
-    format_uint2(l_sec % 60, l_ss);
-    char lap_buf[16];
-    lap_buf[0] = 'L'; lap_buf[1] = 'A'; lap_buf[2] = 'P'; lap_buf[3] = ' ';
-    lap_buf[4] = l_mm[0]; lap_buf[5] = l_mm[1]; lap_buf[6] = ':';
-    lap_buf[7] = l_ss[0]; lap_buf[8] = l_ss[1]; lap_buf[9] = '\0';
+    fb_fill_rect(26, 106, 344, 110, C_PANEL);
+    put_clock(buf, (timer_left_ms() + 999) / 1000 * 1000);
+    draw_centered(138, buf, C_WHITE, 7);
 
-    fb_draw_string(36, 250, lap_buf, 0x005AC8FA, 3);
-    fb_draw_string(36, 310, sw_running ? "RUNNING" : "PAUSED",
-                   sw_running ? 0x0034C759 : 0x00FF9500, 3);
+    uint64_t total = (uint64_t)timer_minutes * 60000;
+    fb_fill_rect(26, 236, 344, 12, C_PANEL);
+    fb_fill_rect(26, 236, (int)(timer_left_ms() * 344 / total), 12, 0x00AF52DE);
+    fb_draw_string(36, 290, timer.running ? "RUNNING" : used ? "PAUSED" : "READY",
+                   timer.running ? C_GREEN : C_ORANGE, 3);
 
-    fb_draw_string(24, 404, "ENTER:START-STOP  W:LAP", 0x008E8E93, 2);
-    fb_draw_string(24, 436, "S:RESET      SPACE:BACK", 0x008E8E93, 2);
+    fb_draw_string(24, 404, used ? "W:+1 MIN  S:RESET" : "W-S:MINUTES", C_GREY, 2);
+    fb_draw_string(24, 436, "ENTER:START-STOP", C_GREY, 2);
+}
+
+static void render_timer_alarm(void) {
+    int on = (plat_ms() / 500) & 1;
+    fb_fill_rect(16, 16, 364, 452, on ? 0x00AF52DE : 0x00301640);
+    draw_centered(170, "TIME'S UP", C_WHITE, 5);
+    draw_centered(250, "ANY KEY TO DISMISS", C_WHITE, 2);
+}
+
+static void render_workout(void) {
+    char buf[24];
+    uint64_t ms = span_ms(&workout);
+    fb_draw_string(28, 28, "WORKOUT", C_GREEN, 3);
+
+    fb_fill_rect(26, 106, 344, 110, C_PANEL);
+    put_clock(buf, ms);
+    draw_centered(138, buf, C_WHITE, str_len(buf) > 5 ? 6 : 7);
+
+    if (hr_is_fresh()) put_str(put_int(put_str(buf, "HR: "), hr_bpm, 1), " BPM");
+    else put_str(buf, "HR: --");
+    fb_draw_string(36, 250, buf, C_RED, 3);
+    fb_draw_string(36, 310, workout.running ? "ACTIVE" : ms ? "PAUSED" : "READY",
+                   workout.running ? C_GREEN : C_ORANGE, 3);
+
+    fb_draw_string(24, 404, "ENTER:START-PAUSE", C_GREY, 2);
+    fb_draw_string(24, 436, "S:FINISH    SPACE:BACK", C_GREY, 2);
+}
+
+/* Word-wraps s into at most `lines` lines of `cols` characters. */
+static void draw_wrapped(int x, int y, const char *s, int cols, int lines, uint32_t color) {
+    while (*s && lines--) {
+        int n = 0, brk = 0;
+        while (s[n] && n < cols) {
+            if (s[n] == ' ') brk = n;
+            n++;
+        }
+        if (s[n] && s[n] != ' ' && brk) n = brk;
+        for (int i = 0; i < n; i++) {
+            /* last line but text remains: mark the cut */
+            char c = (!lines && s[n] && i >= n - 2) ? '.' : s[i];
+            fb_draw_char(x + i * 12, y, c, color, 2);
+        }
+        s += n;
+        while (*s == ' ') s++;
+        y += 20;
+    }
 }
 
 static void render_notifications(void) {
-    fb_draw_string(28, 28, "BRIANSPHONE DRAWER", 0x005AC8FA, 2);
+    fb_draw_string(28, 28, "BRIANSPHONE DRAWER", C_CYAN, 2);
 
     if (notif_count == 0) {
-        fb_fill_rect(28, 160, 340, 100, 0x00161F2C);
-        fb_draw_string(64, 198, "NO NOTIFICATIONS", 0x008E8E93, 2);
+        fb_fill_rect(28, 160, 340, 100, C_PANEL);
+        draw_centered(203, "NO NOTIFICATIONS", C_GREY, 2);
     } else {
-        for (int i = 0; i < notif_count; i++) {
-            int y = 76 + i * 108;
-            if (i == notif_selected) {
-                fb_fill_rect(24, y - 4, 348, 98, 0x005AC8FA);
-            }
-            fb_fill_rect(28, y, 340, 90, 0x00161F2C);
-            fb_draw_string(42, y + 16, notif_titles[i], 0x005AC8FA, 2);
-            fb_draw_string(42, y + 48, notif_bodies[i], 0x00FFFFFF, 2);
+        char buf[12], *p = put_int(buf, notif_selected + 1, 1);
+        *p++ = '/';
+        put_int(p, notif_count, 1);
+        fb_draw_string(332, 28, buf, C_GREY, 2);
+
+        int first = notif_selected < NOTIF_VISIBLE ? 0 : notif_selected - NOTIF_VISIBLE + 1;
+        for (int i = first; i < notif_count && i < first + NOTIF_VISIBLE; i++) {
+            int y = 70 + (i - first) * 108;
+            if (i == notif_selected) fb_fill_rect(24, y - 4, 348, 102, C_CYAN);
+            fb_fill_rect(28, y, 340, 94, C_PANEL);
+            fb_draw_string(42, y + 8, notifs[i].title, C_CYAN, 2);
+            draw_wrapped(42, y + 30, notifs[i].body, 26, 3, C_WHITE);
         }
     }
 
-    fb_draw_string(24, 404, "W-S:SCROLL  ENTER:CLEAR", 0x008E8E93, 2);
-    fb_draw_string(24, 436, "SPACE:BACK TO APP GRID", 0x008E8E93, 2);
+    fb_draw_string(24, 404, "W-S:SCROLL  ENTER:CLEAR", C_GREY, 2);
+    fb_draw_string(24, 436, "SPACE:BACK TO APP GRID", C_GREY, 2);
 }
 
-void watch_shell_render_frame(uint32_t tick) {
-    (void)tick;
+static void render_settings(void) {
+    static const char *const names[SETTING_COUNT] = {
+        "THEME", "CLOCK", "UTC", "BRIGHTNESS", "POWER OFF"
+    };
+    static const char *const themes[3] = {"CYAN", "GREEN", "ORANGE"};
+    fb_draw_string(28, 28, "SETTINGS", C_GREY, 3);
+    for (int i = 0; i < SETTING_COUNT; i++) {
+        int y = 74 + i * 62, off = utc_offset_min < 0 ? -utc_offset_min : utc_offset_min;
+        char v[12] = "", *p;
+        if (i == setting_index) fb_fill_rect(24, y - 4, 348, 60, accent());
+        fb_fill_rect(28, y, 340, 52, C_PANEL);
+        fb_draw_string(42, y + 19, names[i], i == 4 ? C_RED : C_WHITE, 2);
+        if (i == 0) put_str(v, themes[face_theme]);
+        else if (i == 1) put_str(v, clock_24h ? "24H" : "12H");
+        else if (i == 2) {
+            v[0] = utc_offset_min < 0 ? '-' : '+';
+            p = put_int(v + 1, off / 60, 2);
+            *p++ = ':';
+            put_int(p, off % 60, 2);
+        } else if (i == 3) put_str(put_int(v, brightness, 1), "%");
+        fb_draw_string(354 - str_len(v) * 12, y + 19, v, accent(), 2);
+    }
+    fb_draw_string(28, 400, "BRIANSWATCHOS V" BWATCHOS_VERSION, C_GREY, 2);
+    fb_draw_string(24, 436, "ENTER:CHANGE  SPACE:BACK", C_GREY, 2);
+}
+
+static void render(void) {
     render_bezel_and_crown();
-    if (current_screen == SCREEN_WATCH_FACE) render_watch_face();
-    else if (current_screen == SCREEN_APP_GRID) render_app_grid();
-    else if (current_screen == SCREEN_ACTIVITY) render_activity_rings();
-    else if (current_screen == SCREEN_NETWORK) render_network_screen();
-    else if (current_screen == SCREEN_HEART_RATE) render_heart_rate_ecg();
-    else if (current_screen == SCREEN_STOPWATCH) render_stopwatch();
-    else render_notifications();
+    if (timer_ringing) render_timer_alarm();
+    else switch (current_screen) {
+    case SCREEN_WATCH_FACE:    render_watch_face(); break;
+    case SCREEN_APP_GRID:      render_app_grid(); break;
+    case SCREEN_ACTIVITY:      render_activity_rings(); break;
+    case SCREEN_NETWORK:       render_network_screen(); break;
+    case SCREEN_HEART_RATE:    render_heart_rate(); break;
+    case SCREEN_STOPWATCH:     render_stopwatch(); break;
+    case SCREEN_NOTIFICATIONS: render_notifications(); break;
+    case SCREEN_WORKOUT:       render_workout(); break;
+    case SCREEN_TIMER:         render_timer(); break;
+    case SCREEN_SETTINGS:      render_settings(); break;
+    }
+    fb_present(brightness);
+}
+
+/* Changes whenever the current screen would look different without input. */
+static uint64_t frame_key(void) {
+    if (timer_ringing) return plat_ms() / 500;
+    switch (current_screen) {
+    case SCREEN_WATCH_FACE: return (uint64_t)(local_seconds() / 60) * 2 + (uint64_t)hr_is_fresh();
+    case SCREEN_HEART_RATE: return hr_is_fresh() ? plat_ms() / 50 : 0;
+    case SCREEN_STOPWATCH:  return span_ms(&stopwatch) / 100;
+    case SCREEN_TIMER:      return (timer_left_ms() + 999) / 1000;
+    case SCREEN_WORKOUT:    return span_ms(&workout) / 1000 * 2 + (uint64_t)hr_is_fresh();
+    default:                return 0;
+    }
+}
+
+void watch_shell_update(void) {
+    roll_activity_day();
+    if (timer.running && timer_left_ms() == 0) {
+        span_reset(&timer);
+        timer_ringing = 1;
+        dirty = 1;
+        uart_puts("[Timer] time's up\n");
+    }
+    uint64_t key = frame_key();
+    if (dirty || key != last_frame_key) {
+        dirty = 0;
+        last_frame_key = key;
+        render();
+    }
 }
