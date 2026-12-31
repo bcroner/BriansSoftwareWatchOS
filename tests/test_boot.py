@@ -164,6 +164,79 @@ def tv_remote_test(w):
     w.screen("GRID", "spc")
 
 
+def vision_test(w):
+    """A stand-in headset: it stays silent, asks, allows, and loses a datagram."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", 5558))
+    except OSError:
+        print("skipping Vision: UDP port 5558 is in use here")
+        return
+    s.settimeout(0.1)
+    st = {"seen": 0, "seq": 0, "state": "V|0|0||", "peer": None, "events": [], "states": []}
+
+    def say(kind, payload="", seq=0):
+        s.sendto(f"BSL1|V|{st['id']}|77|{st['session']}|{seq}|{st['seen']}|{kind}|{payload}".encode(), st["peer"])
+
+    def run(until, event=None, timeout=15):
+        """Answer the watch until the condition holds and any event is acknowledged."""
+        if event:
+            st["seq"] += 1
+        end, dropped = time.time() + timeout, False
+        while time.time() < end:
+            try:
+                data, st["peer"] = s.recvfrom(300)
+            except TimeoutError:
+                data = None
+            if data:
+                _, role, st["id"], st["session"], peer, seq, ack, kind, payload = data.decode().split("|", 8)
+                assert role == "W"
+                if kind == "E" and int(seq) > st["seen"]:
+                    if not dropped:         # it has to come again
+                        dropped = True
+                        continue
+                    st["seen"] = int(seq)
+                    st["events"].append(payload)
+                if kind == "S":
+                    st["states"].append(payload.split("|"))
+                if event and int(ack) == st["seq"]:
+                    event = None
+                say("E", event, st["seq"]) if event else say("S", st["state"])
+            if not event and until():
+                return
+        raise AssertionError(f"the headset never got what it expected; it has {st}")
+
+    run(lambda: "[Vision] connected" in w.text())
+    w.screen("VISION", "ret")
+    w.key("s")
+    run(lambda: False if st["events"] or st["states"] else time.sleep(0.5) or True)
+    w.shot("vision_code")
+
+    st["state"] = "V|1|60|Home|Photos"
+    run(lambda: "[Vision] paired" in w.text() and any(e.startswith("SYNC|") for e in st["events"]))
+    assert not any(e.startswith("KEY") for e in st["events"]), "a press from before pairing got through"
+    w.shot("vision")
+    for key, name in (("s", "NEXT"), ("w", "PREV"), ("ret", "PINCH"), ("a", "LEFT"), ("j", "DOWN"), ("b", "HOME"), ("equal", "MORE")):
+        w.key(key)
+        run(lambda: st["events"][-1] == f"KEY|{name}")
+    w.send("HELLO|a|b")
+    run(lambda: st["events"][-1].startswith("MSG|") and st["events"][-1].endswith("|HELLO|a|b"))
+    assert w.text().rstrip().split("screen=")[-1].startswith("VISION"), "a message took the remote away"
+    n = st["events"][-1].split("|")[1]
+    run(lambda: f"GONE|{n}" in st["events"], f"CLEAR|{n}")
+    run(lambda: st["states"][-1][7] == "1", "WORKOUT")
+    run(lambda: st["states"][-1][7] == "2", "WORKOUT")
+    run(lambda: st["states"][-1][11] == "1", "FIND|1")
+    w.shot("found")
+    w.key("ret")
+    run(lambda: st["states"][-1][11] == "0")
+    w.key("x")
+    w.wait("[Vision] off")
+    s.close()
+    w.key("x")
+    w.screen("GRID", "spc")
+
+
 def main_test(tmp):
     w = Watch(tmp)
     try:
@@ -267,7 +340,9 @@ def main_test(tmp):
         w.screen("GRID", "spc")
         w.key("s", "s", "s")             # crown was on TIMER
         tv_remote_test(w)
-        w.key("w")
+        w.key("s")
+        vision_test(w)
+        w.key("w", "w")
         w.screen("SETTINGS", "ret")
         w.key("s", "ret", "s", "ret", "s", "ret", "ret")
         w.shot("settings")
