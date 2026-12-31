@@ -123,6 +123,47 @@ def count(px, color, box=(0, 0, W, H)):
                for y in range(y0, y1) for x in range(x0, x1))
 
 
+def tv_remote_test(w):
+    """A stand-in TV on the real port, which loses the first copy of a press."""
+    tv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        tv.bind(("127.0.0.1", 5556))
+    except OSError:
+        print("skipping the TV remote: UDP port 5556 is in use here")
+        return
+    tv.settimeout(0.1)
+
+    def serve(want, lose=0):
+        end = time.time() + 15
+        while time.time() < end:
+            try:
+                data, peer = tv.recvfrom(100)
+            except TimeoutError:
+                continue
+            _, number, key = data.decode().split("|")
+            if key == want and lose:
+                lose -= 1
+                lost = number
+                continue
+            tv.sendto(f"TV|{number}|PLAYING|75|Salt".encode(), peer)
+            if key == want:
+                assert "lost" not in locals() or lost == number
+                return
+        raise AssertionError(f"the watch never sent {want}")
+
+    w.screen("TVREMOTE", "ret")
+    serve("HELLO")
+    w.wait("[TV] connected")
+    for key, name in (("w", "UP"), ("a", "LEFT"), ("ret", "SELECT"), ("p", "PLAY"), ("equal", "VOLUP"), ("b", "BACK")):
+        w.key(key)
+        serve(name, lose=1 if name == "PLAY" else 0)
+    w.shot("tv_remote")
+    tv.close()
+    w.wait("[TV] lost", timeout=10)
+    w.shot("tv_lost")
+    w.screen("GRID", "spc")
+
+
 def main_test(tmp):
     w = Watch(tmp)
     try:
@@ -224,7 +265,9 @@ def main_test(tmp):
 
         # Settings
         w.screen("GRID", "spc")
-        w.key("s", "s")                  # crown was on TIMER
+        w.key("s", "s", "s")             # crown was on TIMER
+        tv_remote_test(w)
+        w.key("w")
         w.screen("SETTINGS", "ret")
         w.key("s", "ret", "s", "ret", "s", "ret", "ret")
         w.shot("settings")

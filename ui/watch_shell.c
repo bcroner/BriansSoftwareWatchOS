@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "watch_shell.h"
+#include "tv_remote.h"
 #include "../kernel/platform.h"
 #include "../kernel/ramfb.h"
 #include "../kernel/timeutil.h"
@@ -33,12 +34,13 @@ typedef enum {
     SCREEN_NOTIFICATIONS = 6,
     SCREEN_WORKOUT       = 7,
     SCREEN_TIMER         = 8,
-    SCREEN_SETTINGS      = 9
+    SCREEN_SETTINGS      = 9,
+    SCREEN_TV_REMOTE     = 10
 } watch_screen_t;
 
 static const char *const screen_names[] = {
     "FACE", "GRID", "ACTIVITY", "NETWORK", "HEART", "STOPWATCH",
-    "NOTIFICATIONS", "WORKOUT", "TIMER", "SETTINGS"
+    "NOTIFICATIONS", "WORKOUT", "TIMER", "SETTINGS", "TVREMOTE"
 };
 
 static const struct {
@@ -54,6 +56,7 @@ static const struct {
     {"TIMER",      0x00AF52DE, SCREEN_TIMER},
     {"ACTIVITY",   0x00C2185B, SCREEN_ACTIVITY},
     {"SETTINGS",   C_GREY,     SCREEN_SETTINGS},
+    {"TV REMOTE",  0x005856D6, SCREEN_TV_REMOTE},
 };
 #define APP_COUNT ARRAY_LEN(apps)
 
@@ -180,6 +183,7 @@ static uint64_t timer_left_ms(void) {
 }
 
 static void go_to(watch_screen_t s) {
+    if (s == SCREEN_TV_REMOTE && net_up) tv_remote_open((uint32_t)plat_ms());
     current_screen = s;
     dirty = 1;
     uart_puts("[shell] screen=");
@@ -343,6 +347,9 @@ static void crown(int dir) {   /* -1 = up (W), +1 = down (S) */
             timer_minutes--;
         }
         break;
+    case SCREEN_TV_REMOTE:
+        tv_remote_press(dir < 0 ? TV_UP : TV_DOWN);
+        break;
     case SCREEN_WORKOUT:
         if (dir > 0 && span_ms(&workout)) {
             int mins = (int)(span_ms(&workout) / 60000);
@@ -367,6 +374,7 @@ static void enter(void) {
     case SCREEN_WORKOUT:       span_toggle(&workout); break;
     case SCREEN_TIMER:         span_toggle(&timer); break;
     case SCREEN_SETTINGS:      setting_activate(); break;
+    case SCREEN_TV_REMOTE:     tv_remote_press(TV_SELECT); break;
     case SCREEN_STOPWATCH:
         span_toggle(&stopwatch);
         uart_puts(stopwatch.running ? "[Stopwatch] Started\n" : "[Stopwatch] Paused\n");
@@ -374,6 +382,21 @@ static void enter(void) {
     default:
         break;
     }
+}
+
+/* Swipes and buttons that only the TV remote has. */
+static int tv_key(char key) {
+    static const struct { char key; tv_key_t press; } map[] = {
+        {'a', TV_LEFT}, {'d', TV_RIGHT}, {'b', TV_BACK}, {'\b', TV_BACK}, {0x7F, TV_BACK},
+        {'p', TV_PLAY}, {'=', TV_VOLUP}, {'+', TV_VOLUP}, {'-', TV_VOLDOWN}, {'m', TV_MENU},
+    };
+    for (int i = 0; i < ARRAY_LEN(map); i++) {
+        if (map[i].key == key) {
+            tv_remote_press(map[i].press);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void watch_shell_handle_key(char key) {
@@ -387,6 +410,8 @@ void watch_shell_handle_key(char key) {
     if (key == ' ' || key == '\t') {
         go_to(current_screen >= SCREEN_HEART_RATE ? SCREEN_APP_GRID
                                                   : (watch_screen_t)((current_screen + 1) % 4));
+    } else if (current_screen == SCREEN_TV_REMOTE && tv_key(key)) {
+        /* sent */
     } else if (key == 'w' || key == 'k') {
         crown(-1);
     } else if (key == 's' || key == 'j') {
@@ -410,7 +435,7 @@ static void render_bezel_and_crown(void) {
     fb_fill_rect(12, 12, 4, 460, 0x002B3545);
     fb_fill_rect(380, 12, 4, 460, 0x002B3545);
 
-    fb_fill_rect(386, 110 + crown_index * 14, 8, 44, C_CYAN);
+    fb_fill_rect(386, 110 + crown_index * 12, 8, 44, C_CYAN);
     fb_fill_rect(386, 265, 6, 70, C_GREY);
 }
 
@@ -456,10 +481,10 @@ static void render_app_grid(void) {
     for (int i = 0; i < APP_COUNT; i++) {
         int row = i / 2;
         int x = 36 + (i % 2) * 170 + ((row % 2) * 14);
-        int y = 74 + row * 88;
-        if (i == crown_index) fb_fill_rect(x - 5, y - 5, 150, 82, C_WHITE);
-        fb_fill_rect(x, y, 140, 72, apps[i].color);
-        fb_draw_string(x + 11, y + 29, apps[i].name, C_WHITE, 2);
+        int y = 70 + row * 72;
+        if (i == crown_index) fb_fill_rect(x - 5, y - 5, 150, 68, C_WHITE);
+        fb_fill_rect(x, y, 140, 58, apps[i].color);
+        fb_draw_string(x + 11, y + 22, apps[i].name, C_WHITE, 2);
     }
     fb_draw_string(30, 436, "W-S:CROWN  ENTER:OPEN", C_GREY, 2);
 }
@@ -669,6 +694,36 @@ static void render_notifications(void) {
     fb_draw_string(24, 436, "SPACE:BACK TO APP GRID", C_GREY, 2);
 }
 
+static void render_tv_remote(void) {
+    const tv_status_t *tv = tv_remote_status();
+    fb_draw_string(28, 28, "TV REMOTE", 0x005856D6, 3);
+
+    fb_fill_rect(26, 66, 344, 112, C_PANEL);
+    if (!net_up) {
+        fb_draw_string(38, 80, "NO NETWORK", C_GREY, 2);
+    } else if (!tv->connected) {
+        fb_draw_string(38, 80, tv->lost_presses ? "TV STOPPED ANSWERING" : "LOOKING FOR THE TV...", C_ORANGE, 2);
+        draw_wrapped(38, 106, "ON THE TV: SETTINGS, WATCH AS A REMOTE, ON", 27, 3, C_GREY);
+    } else {
+        char buf[16];
+        fb_draw_string(38, 80, tv->state, C_GREEN, 2);
+        put_str(put_int(put_str(buf, "VOL "), tv->volume, 1), "%");
+        fb_draw_string(358 - str_len(buf) * 12, 80, buf, C_GREY, 2);
+        draw_wrapped(38, 106, tv->title[0] ? tv->title : "NOTHING PLAYING", 27, 3, tv->title[0] ? C_WHITE : C_GREY);
+    }
+
+    static const struct { const char *key, *does; } help[] = {
+        {"W-S", "UP-DOWN"}, {"A-D", "LEFT-RIGHT"}, {"ENTER", "SELECT"}, {"P", "PLAY-PAUSE"},
+        {"B", "BACK"}, {"- +", "VOLUME"}, {"M", "TV MENU"},
+    };
+    uint32_t c = tv->connected && net_up ? C_WHITE : 0x00505058;
+    for (int i = 0; i < ARRAY_LEN(help); i++) {
+        fb_draw_string(38, 200 + i * 32, help[i].key, c == C_WHITE ? accent() : c, 2);
+        fb_draw_string(130, 200 + i * 32, help[i].does, c, 2);
+    }
+    fb_draw_string(24, 436, "SPACE:BACK TO APP GRID", C_GREY, 2);
+}
+
 static void render_settings(void) {
     static const char *const names[SETTING_COUNT] = {
         "THEME", "CLOCK", "UTC", "BRIGHTNESS", "POWER OFF"
@@ -709,6 +764,7 @@ static void render(void) {
     case SCREEN_WORKOUT:       render_workout(); break;
     case SCREEN_TIMER:         render_timer(); break;
     case SCREEN_SETTINGS:      render_settings(); break;
+    case SCREEN_TV_REMOTE:     render_tv_remote(); break;
     }
     fb_present(brightness);
 }
@@ -728,6 +784,11 @@ static uint64_t frame_key(void) {
 
 void watch_shell_update(void) {
     roll_activity_day();
+    if (current_screen == SCREEN_TV_REMOTE && net_up) {
+        int was = tv_remote_status()->connected;
+        if (tv_remote_poll((uint32_t)plat_ms())) dirty = 1;
+        if (tv_remote_status()->connected != was) uart_puts(was ? "[TV] lost\n" : "[TV] connected\n");
+    }
     if (timer.running && timer_left_ms() == 0) {
         span_reset(&timer);
         timer_ringing = 1;

@@ -35,7 +35,13 @@ one, and the pinned submodule otherwise.
 The same keys work in the terminal that started QEMU (letters, Space and Enter).
 
 **Apps:** Heart Rate, Workout, Network, Messages, Stopwatch, Timer, Activity,
-Settings (theme, 12/24-hour clock, UTC offset, brightness, power off).
+TV Remote, Settings (theme, 12/24-hour clock, UTC offset, brightness, power off).
+**TV Remote** works [BriansSoftwareTVOS](https://github.com/bcroner/BriansSoftwareTVOS)
+1.6 or newer. On the TV, turn on Settings → Watch as a remote; the watch then finds
+it by itself and shows what is playing. W/S move up and down, A/D left and right,
+Enter selects, B goes back, P plays or pauses, - and + change the volume, M opens
+the TV's menu. Every press is confirmed by the TV and repeated if it gets lost.
+
 Stopwatch, timer and workout keep running while you use other screens. Finishing
 a workout adds its whole minutes to the exercise ring.
 
@@ -50,7 +56,8 @@ One UTF-8 datagram per message, to UDP port 5555:
 | `@HR\|<bpm>` | Heart-rate reading, shown for 60 seconds |
 | `@ACT\|<kcal>\|<exercise min>\|<stand hours>` | Today's activity totals; reset at local midnight |
 
-`tools/companion_send.py` plays the part of the phone:
+The Watch app in [BriansSoftwareiOS](https://github.com/bcroner/BriansSoftwareiOS)
+sends all of these. Without a phone, `tools/companion_send.py` plays the part:
 
 ```bash
 python3 tools/companion_send.py time
@@ -72,6 +79,8 @@ CI does the same on every push to `main` and on pull requests.
   companion and read `--` or zero without it. The moving trace is a stylised
   beat at the reported rate, not an ECG.
 - There is no storage: settings, notifications and totals are lost at power-off.
+- A message that arrives while the TV Remote is open brings up Messages, as anywhere
+  else.
 - Companion messages are not authenticated or encrypted, and there are no
   acknowledgements. `run_qemu.sh` accepts them from this computer only.
 - The network check blocks the watch until it finishes or times out. Up to four
